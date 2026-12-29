@@ -72,6 +72,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/sync" element={<SyncPage />} />
+          <Route path="/sync/:jobId" element={<SyncPage />} />
           <Route path="/sync/log" element={<SyncLogPage />} />
           <Route path="/library" element={<LibraryPage />} />
           <Route path="/library/settings" element={<LibrarySettingsPage />} />

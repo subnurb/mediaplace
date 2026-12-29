@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 import requests as http
 import yt_dlp
 from django.conf import settings
-from django.db import close_old_connections
+from django.db import close_old_connections, models
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
@@ -1173,8 +1173,14 @@ def _run_level3_audio_check(job: SyncJob) -> None:
 
 # ── Parallel match worker ─────────────────────────────────────────────────────
 
-def _match_one_track(sync_track_id: int, job_id: int, isrc: str | None,
-                     tgt_platform: str, src_platform: str) -> dict:
+def _match_one_track(
+    sync_track_id: int,
+    job_id: int,
+    isrc: str | None,
+    tgt_platform: str,
+    src_platform: str,
+    target_source_id: int | None = None,
+) -> dict:
     """ThreadPoolExecutor worker: fetch the best match via API — NO DB writes.
 
     Reads are safe to run concurrently on SQLite; all writes are deferred to
@@ -1226,9 +1232,17 @@ def _match_one_track(sync_track_id: int, job_id: int, isrc: str | None,
                 sync_track_id, sync_track.source_track_id, video_id,
             )
         else:
+            target_source = None
+            if target_source_id:
+                target_source = SourceConnection.objects.filter(id=target_source_id).first()
+            if target_source is None:
+                target_source = job.source_to
+            if target_source is None:
+                raise ValueError("Target source is missing for this sync pair")
+
             # Expensive network call — the reason we parallelize
             video_id, matched_title, confidence, alternatives = _find_match_on_target(
-                job.source_to,
+                target_source,
                 sync_track.source_title,
                 sync_track.source_artist,
                 sync_track.source_duration_ms,
@@ -1288,9 +1302,13 @@ def _apply_match_result(result: dict) -> None:
         status=classify_confidence(result["confidence"]) if video_id else SyncTrack.Status.NOT_FOUND,
         alternatives=result["alternatives"],
     )
+    status = update_fields["status"]
     # When the match comes from the confirmed-match cache, carry the user's
     # prior approval forward so the track shows as "Confirmed" in the new job.
-    if result.get("from_confirmed_cache") and video_id:
+    # Also, for fresh matches that are classified as MATCHED, auto-confirm them
+    # so the user doesn't need to click each one individually (they can still
+    # un-confirm or reject in the UI).
+    if video_id and (result.get("from_confirmed_cache") or status == SyncTrack.Status.MATCHED):
         update_fields["user_feedback"] = "confirmed"
     SyncTrack.objects.filter(id=st_id).update(**update_fields)
 
@@ -1317,8 +1335,27 @@ def sync_confirm_track(request, job_id, track_id):
     except (SyncJob.DoesNotExist, SyncTrack.DoesNotExist):
         return JsonResponse({"error": "Not found"}, status=404)
 
+    # When a user confirms, treat this as a definitive match.
     track.user_feedback = "confirmed"
-    track.save(update_fields=["user_feedback"])
+    if track.target_video_id:
+        track.status = SyncTrack.Status.MATCHED
+        update_fields = ["user_feedback", "status"]
+    else:
+        update_fields = ["user_feedback"]
+    track.save(update_fields=update_fields)
+
+    # Auto-confirm all other tracks in this job that resolved to the same
+    # target on the same platform so the user doesn't have to click each one.
+    if track.target_video_id and job.source_to_id:
+        # Also mark sibling tracks that resolved to the same target as MATCHED
+        # and confirmed so the UI stays consistent.
+        SyncTrack.objects.filter(
+            job=job,
+            target_video_id=track.target_video_id,
+        ).exclude(id=track.id).update(
+            user_feedback="confirmed",
+            status=SyncTrack.Status.MATCHED,
+        )
 
     from django.utils import timezone
     now = timezone.now()
@@ -1410,7 +1447,8 @@ def sync_select_match(request, job_id, track_id):
     track.target_title = chosen.get("title", "")
     track.match_confidence = chosen.get("confidence", 0.0)
     track.user_feedback = "confirmed"
-    track.status = SyncTrack.Status.UNCERTAIN  # user-selected; not algorithm-verified
+    # A manually selected candidate is treated as a confirmed match.
+    track.status = SyncTrack.Status.MATCHED
     track.alternatives = [a for a in alternatives if a.get("video_id") != video_id]
 
     track.save(update_fields=[
@@ -1572,17 +1610,17 @@ def sync_reject_track(request, job_id, track_id):
 
 def _get_match_for_user(request, job_id, match_id):
     try:
-        job = request.user.sync_jobs.get(id=job_id)
-    except SyncJob.DoesNotExist:
-        return None, JsonResponse({"error": "Job not found"}, status=404)
-
-    try:
         match = SyncTrackMatch.objects.select_related("track", "destination__source", "track__job").get(
             id=match_id,
-            track__job=job,
         )
     except SyncTrackMatch.DoesNotExist:
         return None, JsonResponse({"error": "Match not found"}, status=404)
+
+    job = match.track.job
+    # Enforce that the match belongs to the requested job and current user.
+    if job.id != int(job_id) or job.user_id != request.user.id:
+        return None, JsonResponse({"error": "Match not found"}, status=404)
+
     return match, None
 
 
@@ -1597,8 +1635,62 @@ def sync_confirm_match(request, job_id, match_id):
     if error:
         return error
 
+    # When a user confirms for this destination, treat it as a definitive match.
     match.user_feedback = "confirmed"
+    if match.target_video_id:
+        match.status = SyncTrack.Status.MATCHED
+        update_fields = ["user_feedback", "status"]
+    else:
+        update_fields = ["user_feedback"]
+    match.save(update_fields=update_fields)
+
+    # Auto-confirm sibling matches in the same job that point to the same
+    # target track on the same platform.
+    #
+    # For multi-destination jobs we may have the same matched target appear in
+    # multiple playlists for the *same* destination account (same platform +
+    # source connection). When the user confirms one of them, it's safe and
+    # expected UX to mark the others as confirmed too.
+    if match.target_video_id and getattr(match.destination, "source_id", None):
+        SyncTrackMatch.objects.filter(
+            track__job=match.track.job,
+            destination__source_id=match.destination.source_id,
+            target_video_id=match.target_video_id,
+        ).exclude(id=match.id).update(
+            user_feedback="confirmed",
+            status=SyncTrack.Status.MATCHED,
+        )
+
+    return JsonResponse(match.to_dict())
+
+
+@csrf_exempt
+@require_login
+def sync_unconfirm_match(request, job_id, match_id):
+    """POST /api/sync/<id>/matches/<match_id>/unconfirm/
+
+    Clear user confirmation on a destination match without changing the
+    underlying match candidate.
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    match, error = _get_match_for_user(request, job_id, match_id)
+    if error:
+        return error
+
+    match.user_feedback = ""
     match.save(update_fields=["user_feedback"])
+
+    # Also clear confirmation on sibling matches in the same job/account that
+    # point to the same target so the UI stays consistent across playlists.
+    if match.target_video_id and getattr(match.destination, "source_id", None):
+        SyncTrackMatch.objects.filter(
+            track__job=match.track.job,
+            destination__source_id=match.destination.source_id,
+            target_video_id=match.target_video_id,
+        ).exclude(id=match.id).update(user_feedback="")
+
     return JsonResponse(match.to_dict())
 
 
@@ -1698,7 +1790,8 @@ def sync_select_match_alt(request, job_id, match_id):
     match.target_title = chosen.get("title", "")
     match.match_confidence = chosen.get("confidence", 0.0)
     match.user_feedback = "confirmed"
-    match.status = SyncTrack.Status.UNCERTAIN
+    # User explicitly selected this candidate: treat as a confirmed match.
+    match.status = SyncTrack.Status.MATCHED
     match.alternatives = [a for a in alternatives if a.get("video_id") != video_id]
 
     match.save(update_fields=[
@@ -1777,6 +1870,7 @@ def _run_analysis(job_id: int):
                     executor.submit(
                         _match_one_track,
                         st_id, job.id, isrc_map.get(st_id), tgt_platform, src_platform,
+                        job.source_to_id,
                     )
                     for st_id in sync_track_ids
                 ]
@@ -1918,6 +2012,7 @@ def _run_analysis(job_id: int):
                         isrc_map.get(st.id),
                         tgt_platform,
                         src_platform,
+                        dest.source_id,
                     )
                     for st in sync_tracks
                 ]
@@ -1953,6 +2048,9 @@ def _run_analysis(job_id: int):
                             "target_title": matched_title,
                             "match_confidence": confidence,
                             "status": status,
+                            # Auto-confirm matches so user doesn't need to click each one;
+                            # they can still change their mind via the reject/alternative flow.
+                            "user_feedback": "confirmed" if status == SyncTrack.Status.MATCHED else "",
                             "alternatives": result["alternatives"],
                         },
                     )
@@ -2002,6 +2100,36 @@ def sync_analyze(request, job_id):
     thread.start()
 
     return JsonResponse({"status": "analyzing"})
+
+
+@csrf_exempt
+@require_login
+def sync_stop(request, job_id):
+    """POST /api/sync/<id>/stop/ — mark a running sync as stopped by the user.
+
+    This does not hard-cancel background threads but updates the job status so
+    the UI stops polling and clearly indicates that the sync was stopped.
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    # Be tolerant: if the job is missing or belongs to another user, just
+    # return a neutral status so the frontend can stop polling without error.
+    job = request.user.sync_jobs.filter(id=job_id).first()
+    if not job:
+        return JsonResponse({"status": "stopped"})
+
+    if job.status not in (SyncJob.Status.ANALYZING, SyncJob.Status.SYNCING):
+        return JsonResponse({"status": job.status})
+
+    from django.utils import timezone
+
+    job.status = SyncJob.Status.FAILED
+    job.error_message = "Sync stopped by user"
+    job.updated_at = timezone.now()
+    job.save(update_fields=["status", "error_message", "updated_at"])
+
+    return JsonResponse({"status": job.status, "error_message": job.error_message})
 
 
 # ── Push to playlist (background thread) ──────────────────────────────────────
@@ -2065,6 +2193,183 @@ def _add_to_playlist(source_to, playlist_id: str, track_ids: list) -> dict:
                 failed = len(new_ids)
 
     return {"added": added, "already_existed": already_existed, "failed": failed}
+
+
+def _create_playlist_for_source(source_to, playlist_name: str) -> dict:
+    """Create a playlist on the given destination source."""
+    ST = SourceConnection.SourceType
+    if source_to.source_type == ST.YOUTUBE_PUBLISH:
+        from youtube_service import create_playlist
+        return create_playlist(source_to, playlist_name)
+    if source_to.source_type == ST.SOUNDCLOUD:
+        from soundcloud_service import create_playlist
+        return create_playlist(source_to, playlist_name)
+    if source_to.source_type == ST.SPOTIFY:
+        from spotify_service import create_playlist
+        return create_playlist(source_to, playlist_name)
+    raise NotImplementedError("Playlist creation not supported for this platform.")
+
+
+def _maybe_finalize_multi_destination_push(job_id: int) -> None:
+    """Set job to DONE when no eligible destination matches remain unpushed."""
+    from django.utils import timezone
+
+    pending = (
+        SyncTrackMatch.objects
+        .filter(track__job_id=job_id)
+        .filter(destination__role__in=[SyncJobPlaylist.Role.DESTINATION, SyncJobPlaylist.Role.BOTH])
+        .exclude(target_video_id="")
+        .filter(
+            (
+                models.Q(status__in=[SyncTrack.Status.MATCHED, SyncTrack.Status.UPLOADED]) |
+                models.Q(status=SyncTrack.Status.UNCERTAIN, user_feedback="confirmed")
+            ) &
+            models.Q(pushed_to_playlist=False)
+        )
+        .exists()
+    )
+    if not pending:
+        now = timezone.now()
+        SyncJob.objects.filter(id=job_id).update(
+            status=SyncJob.Status.DONE,
+            pushed_at=now,
+            updated_at=now,
+        )
+
+
+def _run_push_destination(
+    job_id: int,
+    destination_id: int,
+    target_playlist_id: str | None,
+    new_playlist_name: str,
+) -> None:
+    """Background worker: push eligible matches for one destination."""
+    from django.db import connection
+    from django.utils import timezone
+
+    try:
+        job = SyncJob.objects.get(id=job_id)
+        destination = SyncJobPlaylist.objects.select_related("source").get(id=destination_id, job=job)
+        source_to = destination.source
+
+        # Keep job in SYNCING while any destination push is running.
+        SyncJob.objects.filter(id=job_id).update(status=SyncJob.Status.SYNCING, updated_at=timezone.now())
+
+        # Create new playlist if requested
+        if new_playlist_name and not target_playlist_id:
+            pl = _create_playlist_for_source(source_to, new_playlist_name)
+            target_playlist_id = pl["id"]
+            playlist_name = pl["name"]
+        else:
+            playlist_name = new_playlist_name or destination.playlist_name or target_playlist_id or ""
+
+        if not target_playlist_id:
+            raise ValueError("target_playlist_id is required for destination push")
+
+        # Persist chosen destination target config
+        SyncJobPlaylist.objects.filter(id=destination.id).update(
+            playlist_id=target_playlist_id,
+            playlist_name=playlist_name,
+        )
+
+        eligible_matches = list(
+            SyncTrackMatch.objects.select_related("track")
+            .filter(track__job=job, destination=destination)
+            .exclude(target_video_id="")
+            .filter(
+                models.Q(status__in=[SyncTrack.Status.MATCHED, SyncTrack.Status.UPLOADED]) |
+                models.Q(status=SyncTrack.Status.UNCERTAIN, user_feedback="confirmed")
+            )
+        )
+
+        existing = _playlist_existing_ids(source_to, target_playlist_id)
+        ST = SourceConnection.SourceType
+
+        if source_to.source_type == ST.YOUTUBE_PUBLISH:
+            from youtube_service import add_video_to_playlist
+            for m in eligible_matches:
+                vid = m.target_video_id
+                if vid in existing:
+                    SyncTrackMatch.objects.filter(id=m.id).update(pushed_to_playlist=True)
+                else:
+                    ok = add_video_to_playlist(source_to, target_playlist_id, vid)
+                    if ok:
+                        SyncTrackMatch.objects.filter(id=m.id).update(pushed_to_playlist=True)
+
+        elif source_to.source_type == ST.SOUNDCLOUD:
+            from soundcloud_service import add_tracks_to_playlist, resolve_track_id
+
+            # Resolve permalink URLs to numeric SC IDs for playlist operations.
+            resolved_pairs = []  # [(numeric_id, match_obj)]
+            for m in eligible_matches:
+                tid = m.target_video_id
+                if tid.startswith("http"):
+                    nid = resolve_track_id(source_to, tid)
+                else:
+                    nid = tid
+                if nid:
+                    resolved_pairs.append((nid, m))
+
+            # Already existing in playlist
+            for nid, m in resolved_pairs:
+                if nid in existing:
+                    SyncTrackMatch.objects.filter(id=m.id).update(pushed_to_playlist=True)
+
+            new_pairs = [(nid, m) for nid, m in resolved_pairs if nid not in existing]
+            if new_pairs:
+                # Deduplicate IDs before sending to API, while preserving mapping
+                new_id_set = []
+                seen = set()
+                for nid, _ in new_pairs:
+                    if nid not in seen:
+                        seen.add(nid)
+                        new_id_set.append(nid)
+                ok = add_tracks_to_playlist(source_to, target_playlist_id, new_id_set)
+                if ok:
+                    for _, m in new_pairs:
+                        SyncTrackMatch.objects.filter(id=m.id).update(pushed_to_playlist=True)
+
+        elif source_to.source_type == ST.SPOTIFY:
+            from spotify_service import add_tracks_to_playlist
+
+            for m in eligible_matches:
+                if m.target_video_id in existing:
+                    SyncTrackMatch.objects.filter(id=m.id).update(pushed_to_playlist=True)
+
+            new_ids = [m.target_video_id for m in eligible_matches if m.target_video_id not in existing]
+            if new_ids:
+                # Deduplicate track IDs for API call.
+                uniq_new_ids = list(dict.fromkeys(new_ids))
+                ok = add_tracks_to_playlist(source_to, target_playlist_id, uniq_new_ids)
+                if ok:
+                    new_id_set = set(uniq_new_ids)
+                    for m in eligible_matches:
+                        if m.target_video_id in new_id_set:
+                            SyncTrackMatch.objects.filter(id=m.id).update(pushed_to_playlist=True)
+
+        # Finalize job only when all destinations have no remaining eligible-unpushed matches.
+        _maybe_finalize_multi_destination_push(job_id)
+
+    except Exception as exc:
+        logger.error(
+            "[sync_push_destination] job=%s destination=%s FAILED: %s",
+            job_id, destination_id, exc,
+        )
+        if settings.DEBUG:
+            traceback.print_exc()
+        try:
+            _category, user_message = classify_sync_error(str(exc))
+            SyncJob.objects.filter(id=job_id).update(
+                status=SyncJob.Status.FAILED,
+                error_message=user_message,
+            )
+        except Exception:
+            try:
+                SyncJob.objects.filter(id=job_id).update(status=SyncJob.Status.FAILED)
+            except Exception:
+                pass
+    finally:
+        connection.close()
 
 
 def _run_push(job_id: int, target_playlist_id: str | None, new_playlist_name: str) -> None:
@@ -2260,9 +2565,6 @@ def sync_push(request, job_id):
     except SyncJob.DoesNotExist:
         return JsonResponse({"error": "Job not found"}, status=404)
 
-    if job.status == SyncJob.Status.SYNCING:
-        return JsonResponse({"error": "Push already in progress"}, status=409)
-
     try:
         data = json_module.loads(request.body or "{}")
     except Exception:
@@ -2286,7 +2588,7 @@ def sync_push(request, job_id):
         thread.start()
         return JsonResponse({"status": "syncing"})
 
-    # Multi-destination push: use the first destination entry (frontend calls once per dest)
+    # Multi-destination push: run one worker per destination entry.
     destinations = data.get("destinations") or []
     if not destinations:
         return JsonResponse(
@@ -2294,24 +2596,50 @@ def sync_push(request, job_id):
             status=400,
         )
 
-    dest = destinations[0]
-    target_playlist_id = dest.get("playlist_id") or ""
-    new_playlist_name = dest.get("new_playlist_name") or ""
+    # Validate all destination entries first.
+    normalized = []
+    seen_dest_ids = set()
+    for dest in destinations:
+        destination_id = dest.get("destination_id")
+        target_playlist_id = dest.get("playlist_id") or ""
+        new_playlist_name = dest.get("new_playlist_name") or ""
 
-    if not target_playlist_id and not new_playlist_name:
-        return JsonResponse(
-            {"error": "Each destination needs playlist_id or new_playlist_name"},
-            status=400,
+        if not destination_id:
+            return JsonResponse({"error": "destination_id is required for each destination"}, status=400)
+        if destination_id in seen_dest_ids:
+            continue
+        seen_dest_ids.add(destination_id)
+
+        if not target_playlist_id and not new_playlist_name:
+            return JsonResponse(
+                {"error": "Each destination needs playlist_id or new_playlist_name"},
+                status=400,
+            )
+
+        # Ensure destination belongs to the current job.
+        if not job.sync_playlists.filter(id=destination_id).exists():
+            return JsonResponse(
+                {"error": f"Destination {destination_id} does not belong to this job"},
+                status=400,
+            )
+
+        normalized.append((destination_id, target_playlist_id or None, new_playlist_name))
+
+    if not normalized:
+        return JsonResponse({"error": "No valid destinations provided"}, status=400)
+
+    # Mark job syncing up-front so pollers can show progress immediately.
+    SyncJob.objects.filter(id=job_id).update(status=SyncJob.Status.SYNCING)
+
+    for destination_id, target_playlist_id, new_playlist_name in normalized:
+        thread = threading.Thread(
+            target=_run_push_destination,
+            args=(job_id, destination_id, target_playlist_id, new_playlist_name),
+            daemon=True,
         )
+        thread.start()
 
-    thread = threading.Thread(
-        target=_run_push,
-        args=(job_id, target_playlist_id or None, new_playlist_name),
-        daemon=True,
-    )
-    thread.start()
-
-    return JsonResponse({"status": "syncing"})
+    return JsonResponse({"status": "syncing", "started": len(normalized)})
 
 
 # ── Excel export ──────────────────────────────────────────────────────────────
@@ -2599,6 +2927,15 @@ def sync_unconfirm_track(request, job_id, track_id):
 
     track.user_feedback = ""
     track.save(update_fields=["user_feedback"])
+
+    # Also clear confirmation on any sibling tracks in this job that point to
+    # the same target on this platform so the UI stays consistent.
+    if track.target_video_id:
+        SyncTrack.objects.filter(
+            job=job,
+            target_video_id=track.target_video_id,
+        ).exclude(id=track.id).update(user_feedback="")
+
     return JsonResponse(track.to_dict())
 
 
@@ -2636,7 +2973,13 @@ def sync_confirm_all(request, job_id):
     updated = []
     for track in eligible:
         track.user_feedback = "confirmed"
-        track.save(update_fields=["user_feedback"])
+        # Ensure confirmed tracks are marked as MATCHED.
+        if track.target_video_id:
+            track.status = SyncTrack.Status.MATCHED
+            update_fields = ["user_feedback", "status"]
+        else:
+            update_fields = ["user_feedback"]
+        track.save(update_fields=update_fields)
 
         # Update fingerprint match counts
         for platform, track_id_val in [

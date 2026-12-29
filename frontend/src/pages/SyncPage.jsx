@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useDispatch, useSelector } from 'react-redux'
+import { useNavigate, useParams } from 'react-router-dom'
 import {
   fetchPlaylists,
   createSyncJob,
@@ -17,10 +18,13 @@ import {
   pushToPlaylist,
   clearJob,
   clearError,
+  stopSyncJob,
   // Match-level actions for multi-destination jobs
+  loadJob,
   confirmMatch,
   rejectMatch,
   selectMatchForDestination,
+  unconfirmMatch,
 } from '../store/syncSlice'
 
 // ── Source metadata ───────────────────────────────────────────────────────────
@@ -183,10 +187,31 @@ function TargetLink({ record, targetType }) {
   }
 
   const cfg = TARGET_LINK_CONFIG[targetType]
-  if (cfg && record.target_video_id) {
+  const id = record.target_video_id
+
+  // If backend already stored a full URL (for any platform), prefer it as-is
+  if (id && typeof id === 'string' && id.startsWith('http')) {
     return (
       <a
-        href={cfg.href(record.target_video_id)}
+        href={id}
+        target="_blank"
+        rel="noreferrer"
+        className="text-decoration-none text-truncate d-inline-block"
+        style={{ maxWidth: 200 }}
+        title={record.target_title}
+      >
+        {cfg && (
+          <i className={`bi ${cfg.icon} ${cfg.color} me-1`}></i>
+        )}
+        {record.target_title}
+      </a>
+    )
+  }
+
+  if (cfg && id) {
+    return (
+      <a
+        href={cfg.href(id)}
         target="_blank"
         rel="noreferrer"
         className="text-decoration-none text-truncate d-inline-block"
@@ -536,6 +561,12 @@ function DestinationMatchCell({ match, destination, jobId, dispatch }) {
     setBusy(false)
   }
 
+  async function handleUnconfirm() {
+    setBusy(true)
+    await dispatch(unconfirmMatch({ jobId, matchId: match.id }))
+    setBusy(false)
+  }
+
   return (
     <td className="align-middle small" style={{ minWidth: 180 }}>
       <div className="d-flex flex-column gap-1">
@@ -582,9 +613,19 @@ function DestinationMatchCell({ match, destination, jobId, dispatch }) {
                 </>
               )}
               {confirmed && (
-                <span className="badge rounded-pill bg-success-subtle text-success border border-success-subtle" style={{ fontSize: '0.68rem' }}>
-                  <i className="bi bi-hand-thumbs-up-fill me-1"></i>Confirmed
-                </span>
+                <div className="d-flex align-items-center gap-1">
+                  <span className="badge rounded-pill bg-success-subtle text-success border border-success-subtle" style={{ fontSize: '0.68rem' }}>
+                    <i className="bi bi-hand-thumbs-up-fill me-1"></i>Confirmed
+                  </span>
+                  <button
+                    className="btn btn-sm btn-outline-secondary"
+                    style={{ fontSize: '0.72rem', padding: '2px 6px' }}
+                    title="Remove confirmation for this destination"
+                    onClick={handleUnconfirm}
+                  >
+                    <i className="bi bi-x-circle"></i>
+                  </button>
+                </div>
               )}
             </>
           )}
@@ -658,14 +699,31 @@ function PushToPlaylist({ job, targetPlaylists, targetPlaylistsLoading, dispatch
     (sp) => sp.role === 'destination' || sp.role === 'both',
   )
 
+  const [pushingDestIds, setPushingDestIds] = useState([])
   const [configs, setConfigs] = useState(() =>
     destinationPlaylists.map((dest) => ({
       destinationId: dest.id,
       mode: 'existing',      // 'existing' | 'new'
-      selectedId: '',
+      selectedId: dest.playlist_id || '',
       newName: dest.playlist_name || '',
     })),
   )
+
+  useEffect(() => {
+    setConfigs((prev) => {
+      const prevById = new Map(prev.map((c) => [c.destinationId, c]))
+      return destinationPlaylists.map((dest) => {
+        const existing = prevById.get(dest.id)
+        if (existing) return existing
+        return {
+          destinationId: dest.id,
+          mode: 'existing',
+          selectedId: dest.playlist_id || '',
+          newName: dest.playlist_name || '',
+        }
+      })
+    })
+  }, [destinationPlaylists])
 
   function updateConfig(destinationId, patch) {
     setConfigs((prev) =>
@@ -684,6 +742,7 @@ function PushToPlaylist({ job, targetPlaylists, targetPlaylistsLoading, dispatch
     const matches = Object.values(destMatchesByTrack)
     return matches.filter(
       (m) =>
+        !m.pushed_to_playlist &&
         m.target_video_id &&
         (
           m.status === 'matched' ||
@@ -692,6 +751,63 @@ function PushToPlaylist({ job, targetPlaylists, targetPlaylistsLoading, dispatch
         ),
     )
   }
+
+  function statsForDestination(dest) {
+    const allMatches = []
+    for (const t of tracks) {
+      const m = (t.destination_matches || []).find((x) => x.destination_id === dest.id)
+      if (m) allMatches.push(m)
+    }
+    const ready = eligibleForDestination(dest).length
+    const uploaded = allMatches.filter((m) => m.pushed_to_playlist).length
+    const failed = allMatches.filter((m) => m.status === 'failed').length
+    return { ready, uploaded, failed }
+  }
+
+  // Keep local pushing state in sync with actual readiness so indicators clear
+  // once a destination has no more ready tracks or the job leaves SYNCING.
+  useEffect(() => {
+    setPushingDestIds((prev) =>
+      prev.filter((id) => {
+        const dest = destinationPlaylists.find((d) => d.id === id)
+        if (!dest) return false
+        const { ready } = statsForDestination(dest)
+        return job.status === 'syncing' && ready > 0
+      }),
+    )
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job.status, tracks, destinationPlaylists])
+
+  function handlePushAll() {
+    const destinations = destinationPlaylists
+      .map((dest) => {
+        const cfg = configs.find((c) => c.destinationId === dest.id)
+        const { ready } = statsForDestination(dest)
+        if (!cfg || ready === 0) return null
+        const canPush = cfg.mode === 'existing' ? !!cfg.selectedId : cfg.newName.trim().length > 0
+        if (!canPush) return null
+        return {
+          destination_id: dest.id,
+          playlist_id: cfg.mode === 'existing' ? cfg.selectedId : null,
+          new_playlist_name: cfg.mode === 'new' ? cfg.newName.trim() : '',
+        }
+      })
+      .filter(Boolean)
+
+    if (destinations.length > 0) {
+      const ids = destinations.map((d) => d.destination_id)
+      setPushingDestIds((prev) => Array.from(new Set([...prev, ...ids])))
+      dispatch(pushToPlaylist({ jobId: job.id, destinations }))
+    }
+  }
+
+  const pushableDestinationsCount = destinationPlaylists.filter((dest) => {
+    const cfg = configs.find((c) => c.destinationId === dest.id)
+    if (!cfg) return false
+    const { ready } = statsForDestination(dest)
+    if (ready === 0) return false
+    return cfg.mode === 'existing' ? !!cfg.selectedId : cfg.newName.trim().length > 0
+  }).length
 
   // Legacy jobs fallback: no sync_playlists → show original single-destination panel
   if (!destinationPlaylists.length) {
@@ -709,6 +825,7 @@ function PushToPlaylist({ job, targetPlaylists, targetPlaylistsLoading, dispatch
         ),
     )
     const pushedCount = tracks.filter((t) => t.pushed_to_playlist).length
+    const failedCount = tracks.filter((t) => t.status === 'failed').length
 
     function handleLegacyPush() {
       const payload = {
@@ -744,9 +861,14 @@ function PushToPlaylist({ job, targetPlaylists, targetPlaylistsLoading, dispatch
 
     return (
       <div className="card-body border-top pt-3">
-        <h6 className="fw-semibold mb-3">
-          <i className="bi bi-send me-2 text-primary"></i>Push to Playlist
-        </h6>
+        <div className="mb-3">
+          <h6 className="fw-semibold mb-1">
+            <i className="bi bi-send me-2 text-primary"></i>Apply sync — add matched tracks to the playlist
+          </h6>
+          <p className="text-muted small mb-0">
+            Pick an existing playlist or create a new one, then apply. Only confirmed and matched tracks are added.
+          </p>
+        </div>
         {/* Legacy single-destination controls */}
         <div className="d-flex gap-3 mb-3">
           <div className="form-check">
@@ -821,6 +943,16 @@ function PushToPlaylist({ job, targetPlaylists, targetPlaylistsLoading, dispatch
             {tracks.filter((t) => t.status === 'skipped').length > 0 && (
               <span className="ms-1">(skipping {tracks.filter((t) => t.status === 'skipped').length} skipped)</span>
             )}
+            {pushedCount > 0 && (
+              <span className="ms-2">
+                · <span className="text-success">{pushedCount} already synced</span>
+              </span>
+            )}
+            {failedCount > 0 && (
+              <span className="ms-2">
+                · <span className="text-danger">{failedCount} failed</span>
+              </span>
+            )}
           </span>
           <button
             className="btn btn-primary btn-sm"
@@ -840,19 +972,30 @@ function PushToPlaylist({ job, targetPlaylists, targetPlaylistsLoading, dispatch
   // Multi-destination UI
   return (
     <div className="card-body border-top pt-3">
-      <h6 className="fw-semibold mb-3">
-        <i className="bi bi-send me-2 text-primary"></i>Push to Destinations
-      </h6>
+      <div className="mb-3">
+        <h6 className="fw-semibold mb-1">
+          <i className="bi bi-send me-2 text-primary"></i>Apply sync — add matched tracks to each destination
+        </h6>
+        <p className="text-muted small mb-0">
+          For each destination, choose an existing playlist or create a new one, then push.
+          Only confirmed and matched tracks are added.
+        </p>
+      </div>
       <div className="row g-3">
         {destinationPlaylists.map((dest) => {
           const meta = sourceMeta(dest.source.source_type)
           const cfg = configs.find((c) => c.destinationId === dest.id) || {
             destinationId: dest.id,
             mode: 'existing',
-            selectedId: '',
+            // If this destination already has a playlist_id (from a
+            // bidirectional setup), treat it as the default selected target so
+            // the user can push immediately without re-selecting.
+            selectedId: dest.playlist_id || '',
             newName: dest.playlist_name || '',
           }
           const eligible = eligibleForDestination(dest)
+          const { ready, uploaded, failed } = statsForDestination(dest)
+          const isPushing = pushingDestIds.includes(dest.id) && job.status === 'syncing'
 
           const canPush =
             cfg.mode === 'existing'
@@ -889,34 +1032,6 @@ function PushToPlaylist({ job, targetPlaylists, targetPlaylistsLoading, dispatch
                   </span>
                 </div>
 
-                {/* Mode toggle */}
-                <div className="d-flex gap-3 mb-2">
-                  <div className="form-check">
-                    <input
-                      className="form-check-input"
-                      type="radio"
-                      id={`dest-${dest.id}-existing`}
-                      checked={cfg.mode === 'existing'}
-                      onChange={() => updateConfig(dest.id, { mode: 'existing' })}
-                    />
-                    <label className="form-check-label small" htmlFor={`dest-${dest.id}-existing`}>
-                      Existing playlist
-                    </label>
-                  </div>
-                  <div className="form-check">
-                    <input
-                      className="form-check-input"
-                      type="radio"
-                      id={`dest-${dest.id}-new`}
-                      checked={cfg.mode === 'new'}
-                      onChange={() => updateConfig(dest.id, { mode: 'new' })}
-                    />
-                    <label className="form-check-label small" htmlFor={`dest-${dest.id}-new`}>
-                      New playlist
-                    </label>
-                  </div>
-                </div>
-
                 {cfg.mode === 'new' && (
                   <div className="mb-2">
                     <input
@@ -932,16 +1047,32 @@ function PushToPlaylist({ job, targetPlaylists, targetPlaylistsLoading, dispatch
                 {/* For now we don't have per-destination playlist browsing; keep it simple */}
 
                 <div className="d-flex align-items-center justify-content-between mt-2">
-                  <span className="small text-muted">
-                    <i className="bi bi-music-note-list me-1"></i>
-                    Will add <strong>{eligible.length}</strong> track{eligible.length !== 1 ? 's' : ''}
-                  </span>
+                  <div className="small text-muted">
+                    <div>
+                      <i className="bi bi-music-note-list me-1"></i>
+                      Will add <strong>{ready}</strong> track{ready !== 1 ? 's' : ''}
+                    </div>
+                    <div className="mt-1">
+                      {uploaded > 0 && (
+                        <span className="me-2 text-success">
+                          <i className="bi bi-cloud-upload me-1"></i>
+                          {uploaded} already synced
+                        </span>
+                      )}
+                      {failed > 0 && (
+                        <span className="text-danger">
+                          <i className="bi bi-x-circle me-1"></i>
+                          {failed} failed
+                        </span>
+                      )}
+                    </div>
+                  </div>
                   <button
                     className="btn btn-primary btn-sm"
-                    disabled={!canPush || pushLoading || eligible.length === 0}
+                    disabled={!canPush || pushLoading || ready === 0}
                     onClick={handlePushOne}
                   >
-                    {pushLoading
+                    {isPushing
                       ? <><span className="spinner-border spinner-border-sm me-1" />Pushing…</>
                       : <><i className="bi bi-send me-1"></i>Push</>
                     }
@@ -952,21 +1083,65 @@ function PushToPlaylist({ job, targetPlaylists, targetPlaylistsLoading, dispatch
           )
         })}
       </div>
+      {/* Push all destinations in one action */}
+      {destinationPlaylists.length > 1 && (
+        <div className="d-flex justify-content-end mt-3">
+          <button
+            className="btn btn-primary btn-sm"
+            onClick={handlePushAll}
+            disabled={pushLoading || pushableDestinationsCount === 0}
+          >
+            {pushLoading
+              ? <><span className="spinner-border spinner-border-sm me-1" />Pushing all…</>
+              : <><i className="bi bi-send-check me-1"></i>Push all destinations ({pushableDestinationsCount})</>
+            }
+          </button>
+        </div>
+      )}
     </div>
   )
 }
 
 function JobProgress({ job }) {
   const tracks = job.tracks || []
-  const total = tracks.length
-  if (!total) return null
+  if (!tracks.length) return null
 
-  const done     = tracks.filter((t) => ['matched', 'uploaded', 'skipped', 'not_found', 'failed'].includes(t.status)).length
-  const uploaded = tracks.filter((t) => t.status === 'uploaded').length
-  const uncertain = tracks.filter((t) => t.status === 'uncertain').length
-  const notFound = tracks.filter((t) => t.status === 'not_found').length
-  const matched  = tracks.filter((t) => t.status === 'matched').length
-  const pct = Math.round((done / total) * 100)
+  // Detect multi-destination jobs: tracks have destination_matches populated.
+  const hasDestinationMatches = tracks.some(
+    (t) => Array.isArray(t.destination_matches) && t.destination_matches.length > 0,
+  )
+
+  let total
+  let done
+  let uploaded
+  let uncertain
+  let notFound
+  let matched
+
+  if (hasDestinationMatches) {
+    // Aggregate progress across all destination matches.
+    const allMatches = tracks.flatMap((t) => t.destination_matches || [])
+    total = allMatches.length || tracks.length
+    done = allMatches.filter((m) =>
+      ['matched', 'uploaded', 'skipped', 'not_found', 'failed'].includes(m.status),
+    ).length
+    uploaded = allMatches.filter((m) => m.status === 'uploaded').length
+    uncertain = allMatches.filter((m) => m.status === 'uncertain').length
+    notFound = allMatches.filter((m) => m.status === 'not_found').length
+    matched = allMatches.filter((m) => m.status === 'matched').length
+  } else {
+    // Legacy single-destination progress based on per-track status.
+    total = tracks.length
+    done = tracks.filter((t) =>
+      ['matched', 'uploaded', 'skipped', 'not_found', 'failed'].includes(t.status),
+    ).length
+    uploaded = tracks.filter((t) => t.status === 'uploaded').length
+    uncertain = tracks.filter((t) => t.status === 'uncertain').length
+    notFound = tracks.filter((t) => t.status === 'not_found').length
+    matched = tracks.filter((t) => t.status === 'matched').length
+  }
+
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0
 
   return (
     <div className="mb-3">
@@ -982,6 +1157,120 @@ function JobProgress({ job }) {
         <span><i className="bi bi-question-circle text-warning me-1"></i>{uncertain} uncertain</span>
         <span><i className="bi bi-x-circle text-danger me-1"></i>{notFound} not found</span>
         <span><i className="bi bi-cloud-upload text-info me-1"></i>{uploaded} uploaded</span>
+      </div>
+    </div>
+  )
+}
+
+// ── Sync flow overview (active job) ───────────────────────────────────────────
+
+/**
+ * Compact card representing one playlist within the sync flow, showing its
+ * platform icon, playlist name and account name.
+ */
+function PlaylistChip({ sp }) {
+  const meta = sourceMeta(sp?.source?.source_type)
+  const title = sp?.playlist_name || sp?.playlist_id || meta.label
+  return (
+    <div className="d-flex align-items-center gap-2 px-2 py-2 rounded bg-body border" style={{ minWidth: 0 }}>
+      <i className={`bi ${meta.icon} ${meta.color} fs-5`}></i>
+      <div className="d-flex flex-column" style={{ minWidth: 0 }}>
+        <span className="small fw-semibold text-truncate" style={{ maxWidth: 200 }} title={title}>
+          {title}
+        </span>
+        <span className="text-muted text-truncate" style={{ fontSize: '0.72rem', maxWidth: 200 }}>
+          {sp?.source?.name || meta.label}
+        </span>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Visual overview of what a job synchronizes: source playlists on the left,
+ * an arrow indicating direction, destination playlists on the right. For
+ * bidirectional jobs it shows all playlists together with a ↔ badge.
+ * Falls back to the legacy source_from → source_to display for older jobs.
+ */
+function SyncFlowSummary({ job }) {
+  const sps = job?.sync_playlists || []
+
+  // Legacy single-source/destination job (no sync_playlists rows)
+  if (!sps.length) {
+    if (!job?.source_from || !job?.source_to) return null
+    const fromMeta = sourceMeta(job.source_from.source_type)
+    const toMeta = sourceMeta(job.source_to.source_type)
+    return (
+      <div className="p-3 mb-3 rounded border bg-body-tertiary d-flex align-items-center gap-3 flex-wrap">
+        <div className="d-flex align-items-center gap-2">
+          <i className={`bi ${fromMeta.icon} ${fromMeta.color} fs-5`}></i>
+          <span className="small fw-semibold">{job.source_from.name}</span>
+          {job.playlist_name && <span className="text-muted small">· {job.playlist_name}</span>}
+        </div>
+        <i className="bi bi-arrow-right text-primary fs-5"></i>
+        <div className="d-flex align-items-center gap-2">
+          <i className={`bi ${toMeta.icon} ${toMeta.color} fs-5`}></i>
+          <span className="small fw-semibold">{job.source_to.name}</span>
+        </div>
+      </div>
+    )
+  }
+
+  const bidir = job.direction === 'bidirectional' || sps.some((s) => s.role === 'both')
+
+  if (bidir) {
+    return (
+      <div className="p-3 mb-3 rounded border bg-body-tertiary">
+        <div className="d-flex align-items-center gap-2 mb-2 flex-wrap">
+          <span className="badge rounded-pill bg-primary-subtle text-primary border border-primary-subtle">
+            <i className="bi bi-arrow-left-right me-1"></i>Bidirectional
+          </span>
+          <span className="small text-muted">
+            Missing tracks are synced in both directions between these playlists.
+          </span>
+        </div>
+        <div className="d-flex flex-wrap gap-2">
+          {sps.map((sp) => <PlaylistChip key={sp.id} sp={sp} />)}
+        </div>
+      </div>
+    )
+  }
+
+  const sources = sps.filter((s) => s.role === 'source')
+  const dests = sps.filter((s) => s.role === 'destination')
+
+  return (
+    <div className="p-3 mb-3 rounded border bg-body-tertiary">
+      <div className="row g-3 align-items-stretch">
+        {/* Sources */}
+        <div className="col">
+          <div className="text-uppercase fw-semibold text-muted mb-2" style={{ fontSize: '0.7rem' }}>
+            <i className="bi bi-box-arrow-right me-1 text-info"></i>
+            {sources.length} Source{sources.length !== 1 ? 's' : ''}
+          </div>
+          <div className="d-flex flex-column gap-2">
+            {sources.map((sp) => <PlaylistChip key={sp.id} sp={sp} />)}
+          </div>
+        </div>
+
+        {/* Direction arrow */}
+        <div className="col-auto d-flex align-items-center">
+          <div className="d-flex flex-column align-items-center text-primary px-1">
+            <i className="bi bi-arrow-right fs-3"></i>
+            <span className="text-muted" style={{ fontSize: '0.68rem' }}>One-way</span>
+          </div>
+        </div>
+
+        {/* Destinations */}
+        <div className="col">
+          <div className="text-uppercase fw-semibold text-muted mb-2" style={{ fontSize: '0.7rem' }}>
+            <i className="bi bi-box-arrow-in-right me-1 text-warning"></i>
+            {dests.length} Destination{dests.length !== 1 ? 's' : ''}
+          </div>
+          <div className="d-flex flex-column gap-2">
+            {dests.map((sp) => <PlaylistChip key={sp.id} sp={sp} />)}
+          </div>
+        </div>
       </div>
     </div>
   )
@@ -1003,6 +1292,7 @@ function RoleSelector({ role, onChange }) {
           key={opt.value}
           type="button"
           className={`btn ${role === opt.value ? 'btn-primary' : 'btn-outline-secondary'}`}
+          disabled={false}
           onClick={() => onChange(opt.value)}
           title={opt.desc}
         >
@@ -1014,55 +1304,70 @@ function RoleSelector({ role, onChange }) {
   )
 }
 
-// ── Step indicator ────────────────────────────────────────────────────────────
+// ── Journey phase stepper ─────────────────────────────────────────────────────
 
-function StepIndicator({ currentStep, onStepClick, selectedCount }) {
-  const steps = [
-    { num: 1, label: 'Select Playlists', icon: 'bi-collection-play', enabled: true },
-    { num: 2, label: 'Configure Roles',  icon: 'bi-sliders',         enabled: selectedCount > 0 },
-  ]
+// The full sync journey, from picking playlists to applying the sync.
+const SYNC_PHASES = [
+  { num: 1, label: 'Choose playlists', icon: 'bi-collection-play', hint: 'Pick what to sync' },
+  { num: 2, label: 'Set direction',    icon: 'bi-arrow-left-right', hint: 'Source / destination' },
+  { num: 3, label: 'Review matches',   icon: 'bi-check2-square',    hint: 'Confirm & fix' },
+  { num: 4, label: 'Apply sync',       icon: 'bi-send',             hint: 'Push to playlists' },
+]
 
+function PhaseStepper({ currentPhase, onPhaseClick, isPhaseClickable }) {
   return (
-    <div className="d-flex align-items-center gap-2 mb-3">
-      {steps.map((step, idx) => (
-        <React.Fragment key={step.num}>
-          {idx > 0 && (
-            <div
-              className={`flex-grow-0 ${currentStep > step.num - 1 ? 'bg-primary' : 'bg-secondary-subtle'}`}
-              style={{ height: 2, width: 40 }}
-            />
-          )}
-          <button
-            type="button"
-            className={`btn btn-sm d-flex align-items-center gap-2 ${
-              currentStep === step.num
-                ? 'btn-primary'
-                : currentStep > step.num
-                  ? 'btn-outline-primary'
-                  : 'btn-outline-secondary'
-            }`}
-            disabled={!step.enabled}
-            onClick={() => step.enabled && onStepClick(step.num)}
-            style={{ minWidth: 160 }}
-          >
-            <span
-              className="d-inline-flex align-items-center justify-content-center rounded-circle"
-              style={{
-                width: 24,
-                height: 24,
-                fontSize: '0.75rem',
-                fontWeight: 700,
-                background: currentStep === step.num ? 'rgba(255,255,255,0.2)' : 'transparent',
-              }}
-            >
-              {currentStep > step.num
-                ? <i className="bi bi-check-lg"></i>
-                : step.num}
-            </span>
-            <span className="small fw-semibold">{step.label}</span>
-          </button>
-        </React.Fragment>
-      ))}
+    <div className="card shadow-sm mb-3">
+      <div className="card-body py-3">
+        <div className="d-flex align-items-center">
+          {SYNC_PHASES.map((phase, idx) => {
+            const state =
+              currentPhase === phase.num ? 'current'
+              : currentPhase > phase.num ? 'done'
+              : 'todo'
+            const clickable = isPhaseClickable(phase.num)
+            return (
+              <React.Fragment key={phase.num}>
+                {idx > 0 && (
+                  <div
+                    className="flex-grow-1 mx-2"
+                    style={{
+                      height: 2,
+                      background: currentPhase > phase.num - 1 ? 'var(--bs-primary)' : 'var(--bs-border-color)',
+                    }}
+                  />
+                )}
+                <button
+                  type="button"
+                  className="btn p-0 border-0 bg-transparent d-flex align-items-center gap-2"
+                  style={{ cursor: clickable ? 'pointer' : 'default' }}
+                  disabled={!clickable}
+                  onClick={() => clickable && onPhaseClick(phase.num)}
+                  title={phase.hint}
+                >
+                  <span
+                    className={`d-inline-flex align-items-center justify-content-center rounded-circle flex-shrink-0 ${
+                      state === 'current' ? 'bg-primary text-white'
+                      : state === 'done' ? 'bg-success text-white'
+                      : 'bg-body-tertiary text-muted border'
+                    }`}
+                    style={{ width: 34, height: 34 }}
+                  >
+                    {state === 'done'
+                      ? <i className="bi bi-check-lg"></i>
+                      : <i className={`bi ${phase.icon}`}></i>}
+                  </span>
+                  <span className="d-none d-md-flex flex-column text-start lh-sm">
+                    <span className={`small fw-semibold ${state === 'todo' ? 'text-muted' : ''}`}>
+                      {phase.label}
+                    </span>
+                    <span className="text-muted" style={{ fontSize: '0.7rem' }}>{phase.hint}</span>
+                  </span>
+                </button>
+              </React.Fragment>
+            )
+          })}
+        </div>
+      </div>
     </div>
   )
 }
@@ -1071,6 +1376,8 @@ function StepIndicator({ currentStep, onStepClick, selectedCount }) {
 
 export default function SyncPage() {
   const dispatch = useDispatch()
+  const navigate = useNavigate()
+  const { jobId: jobIdParam } = useParams()
   const { items: sources } = useSelector((s) => s.sources)
   const {
     playlists,
@@ -1086,12 +1393,63 @@ export default function SyncPage() {
   const [browseAccountId, setBrowseAccountId] = useState(null)
   // Each entry: { source_id, playlist_id, playlist_name, role: 'source'|'destination'|'both' }
   const [selectedPlaylists, setSelectedPlaylists] = useState([])
+  const [setupError, setSetupError] = useState(null)
 
   const pollRef = useRef(null)
+  const hydratedSetupJobIdRef = useRef(null)
+
+  function syncPlaylistsToSelected(spList) {
+    return (spList || [])
+      .map((sp) => ({
+        // Backend: SyncJobPlaylist.to_dict() returns { source: {id,...}, playlist_id, playlist_name, role }
+        source_id: sp?.source?.id,
+        playlist_id: sp?.playlist_id || '',
+        playlist_name: sp?.playlist_name || '',
+        role: sp?.role,
+      }))
+      .filter((x) => x.source_id)
+  }
 
   useEffect(() => {
     if (browseAccountId) dispatch(fetchPlaylists(browseAccountId))
   }, [browseAccountId, dispatch])
+
+  // If URL has /sync/:jobId, ensure that job is loaded.
+  useEffect(() => {
+    if (!jobIdParam) return
+    const numericId = Number(jobIdParam)
+    if (!Number.isNaN(numericId) && (!job || job.id !== numericId)) {
+      dispatch(loadJob(numericId))
+    }
+  }, [jobIdParam, job?.id, dispatch])
+
+  // Hydrate wizard setup from the persisted job when resuming.
+  // This lets the user see playlists + roles immediately and adjust them.
+  useEffect(() => {
+    if (!job?.id) return
+    if (hydratedSetupJobIdRef.current === job.id) return
+
+    const spList = job?.sync_playlists || []
+    if (!spList.length) return
+
+    const mapped = syncPlaylistsToSelected(spList)
+    if (!mapped.length) return
+
+    setSelectedPlaylists(mapped)
+    setWizardStep(2)
+
+    // For step 1 playlist browsing, pick a "source-like" entry.
+    if (!browseAccountId) {
+      const srcLike = mapped.find((p) => p.role === 'source' || p.role === 'both') || mapped[0]
+      if (srcLike?.source_id) setBrowseAccountId(srcLike.source_id)
+    }
+
+    hydratedSetupJobIdRef.current = job.id
+  }, [job?.id, job?.sync_playlists, browseAccountId])
+
+  useEffect(() => {
+    setSetupError(null)
+  }, [selectedPlaylists])
 
   useEffect(() => {
     if (job && POLLING_STATUSES.has(job.status)) {
@@ -1146,6 +1504,15 @@ export default function SyncPage() {
 
   async function handleStartSync() {
     if (!selectedPlaylists.length) return
+
+    const hasBidirectional = selectedPlaylists.some((p) => p.role === 'both')
+    const hasSourceOrDestination = selectedPlaylists.some((p) => p.role === 'source' || p.role === 'destination')
+    const isMixedMode = hasBidirectional && hasSourceOrDestination
+    if (isMixedMode) {
+      setSetupError('Invalid configuration: Bidirectional ("both") can’t be mixed with Source/Destination. Use either only "both" (bidirectional) or only "source/destination" (one-way).')
+      return
+    }
+
     const hasSrc = selectedPlaylists.some((p) => p.role === 'source' || p.role === 'both')
     const hasDst = selectedPlaylists.some((p) => p.role === 'destination' || p.role === 'both')
     if (!hasSrc || !hasDst) return
@@ -1158,14 +1525,30 @@ export default function SyncPage() {
       }),
     )
     if (result.meta.requestStatus === 'fulfilled') {
-      dispatch(analyzeSyncJob(result.payload.id))
+      const newId = result.payload.id
+      navigate(`/sync/${newId}`)
+      dispatch(analyzeSyncJob(newId))
     }
   }
 
   function handleReset() {
+    // Keep the previously-saved setup so the user can tweak it and re-run.
+    const spList = job?.sync_playlists || []
+    const restored = spList.length ? syncPlaylistsToSelected(spList) : []
+
     dispatch(clearJob())
-    setSelectedPlaylists([])
+    setSelectedPlaylists(restored)
     setWizardStep(1)
+    hydratedSetupJobIdRef.current = null
+
+    if (restored.length) {
+      const srcLike = restored.find((p) => p.role === 'source' || p.role === 'both') || restored[0]
+      setBrowseAccountId(srcLike?.source_id ?? null)
+    } else {
+      setBrowseAccountId(null)
+    }
+
+    navigate('/sync')
   }
 
   const fromLoading = browseAccountId
@@ -1189,6 +1572,106 @@ export default function SyncPage() {
     (t) => ['matched', 'uncertain'].includes(t.status) && t.target_video_id && t.user_feedback !== 'confirmed'
   ).length
 
+  // When a track is matched/confirmed between platforms, hide duplicates so the
+  // table only shows each song once. This is a pure UI-level dedupe; underlying
+  // data and stats still use all tracks.
+  //
+  // While the job is analyzing, rows appear progressively: only tracks whose
+  // matching finished successfully are shown. Unresolved tracks (pending,
+  // uncertain, not found) are revealed once the analysis completes — this
+  // avoids transient duplicates while cross-platform links aren't known yet.
+  const isAnalyzing = job?.status === 'analyzing'
+
+  const displayTracks = React.useMemo(() => {
+    // A match "links" to another row when the algorithm resolved a target,
+    // even if it's still uncertain — uncertain cross-references between two
+    // rows mean they are the same song seen from two sources.
+    const linksToOther = (status, feedback) =>
+      status === 'matched' || status === 'uncertain' || feedback === 'confirmed'
+
+    // Fully matched = every destination result arrived and none needs review.
+    const isFullyMatched = (t) => {
+      const ms = Array.isArray(t.destination_matches) ? t.destination_matches : []
+      if (ms.length > 0) {
+        return ms.every(
+          (m) =>
+            m.target_video_id &&
+            (m.status === 'matched' || m.status === 'uploaded' || m.user_feedback === 'confirmed'),
+        )
+      }
+      return (
+        !!t.target_video_id &&
+        (t.status === 'matched' || t.status === 'uploaded' || t.user_feedback === 'confirmed')
+      )
+    }
+
+    // === Pass 1: detect cross-platform duplicates ===
+    // Build lookup: source identifier → track.id so we can detect when a
+    // destination match targets another track's source content.
+    const idToTrackId = new Map()
+    for (const t of tracks) {
+      if (t.source_track_id) idToTrackId.set(t.source_track_id, t.id)
+      if (t.source_permalink_url) idToTrackId.set(t.source_permalink_url, t.id)
+    }
+
+    const coveredTrackIds = new Set()
+    for (const t of tracks) {
+      if (coveredTrackIds.has(t.id)) continue
+      const matches = Array.isArray(t.destination_matches) ? t.destination_matches : []
+      for (const m of matches) {
+        if (!m.target_video_id) continue
+        if (!linksToOther(m.status, m.user_feedback)) continue
+        const otherTrackId = idToTrackId.get(m.target_video_id)
+        if (otherTrackId && otherTrackId !== t.id) {
+          coveredTrackIds.add(otherTrackId)
+        }
+      }
+      // Also check legacy single-destination target
+      if (t.target_video_id && linksToOther(t.status, t.user_feedback)) {
+        const otherTrackId = idToTrackId.get(t.target_video_id)
+        if (otherTrackId && otherTrackId !== t.id) {
+          coveredTrackIds.add(otherTrackId)
+        }
+      }
+    }
+
+    // === Pass 2: build display list ===
+    const result = []
+    const seenConfirmedTargets = new Set()
+    for (const t of tracks) {
+      if (coveredTrackIds.has(t.id)) continue
+
+      // Progressive reveal during analysis: only fully-matched rows show up;
+      // everything else waits until the analysis is done.
+      if (isAnalyzing && !isFullyMatched(t)) continue
+
+      // Single-destination: dedupe by target_video_id
+      if (t.target_video_id && (t.status === 'matched' || t.user_feedback === 'confirmed')) {
+        if (seenConfirmedTargets.has(t.target_video_id)) continue
+        seenConfirmedTargets.add(t.target_video_id)
+      }
+      // Multi-destination: dedupe by destination_id:target_video_id
+      if (Array.isArray(t.destination_matches) && t.destination_matches.length > 0) {
+        const allConfirmed = t.destination_matches.every(
+          (m) =>
+            m.target_video_id &&
+            (m.status === 'matched' || m.user_feedback === 'confirmed'),
+        )
+        if (allConfirmed) {
+          const allSeen = t.destination_matches.every(
+            (m) => seenConfirmedTargets.has(`${m.destination_id}:${m.target_video_id}`),
+          )
+          if (allSeen) continue
+          for (const m of t.destination_matches) {
+            seenConfirmedTargets.add(`${m.destination_id}:${m.target_video_id}`)
+          }
+        }
+      }
+      result.push(t)
+    }
+    return result
+  }, [tracks, isAnalyzing])
+
   const targetMeta = targetType ? sourceMeta(targetType) : null
   const matchColHeader = targetMeta
     ? <><i className={`bi ${targetMeta.icon} ${targetMeta.color} me-1`}></i>Match on {targetMeta.label}</>
@@ -1198,7 +1681,35 @@ export default function SyncPage() {
 
   const srcCount = selectedPlaylists.filter((p) => p.role === 'source' || p.role === 'both').length
   const dstCount = selectedPlaylists.filter((p) => p.role === 'destination' || p.role === 'both').length
-  const canStart = srcCount > 0 && dstCount > 0
+  const hasBidirectional = selectedPlaylists.some((p) => p.role === 'both')
+  const hasSourceOrDestination = selectedPlaylists.some((p) => p.role === 'source' || p.role === 'destination')
+  const isMixedMode = hasBidirectional && hasSourceOrDestination
+  const canStart = srcCount > 0 && dstCount > 0 && !isMixedMode
+
+  // Current position within the overall journey (1..4), driving the PhaseStepper.
+  // A value of 5 means "fully complete" so every phase shows as done.
+  let currentPhase
+  if (!job) {
+    currentPhase = wizardStep  // 1 = choose playlists, 2 = set direction
+  } else if (job.status === 'done') {
+    currentPhase = 5           // applied — all phases complete
+  } else if (job.status === 'syncing') {
+    currentPhase = 4           // applying
+  } else {
+    currentPhase = 3           // pending / analyzing / ready / failed → review
+  }
+
+  // Only the setup phases are clickable, and only while no job is running.
+  function isPhaseClickable(num) {
+    if (job) return false
+    if (num === 1) return true
+    if (num === 2) return selectedPlaylists.length > 0
+    return false
+  }
+  function handlePhaseClick(num) {
+    if (num === 1) setWizardStep(1)
+    else if (num === 2 && selectedPlaylists.length > 0) setWizardStep(2)
+  }
 
   return (
     <div className="row justify-content-center mt-4">
@@ -1218,28 +1729,34 @@ export default function SyncPage() {
           </div>
         )}
 
-        {/* ── Setup Card (2-step wizard) ── */}
+        {/* ── Journey overview (always visible) ── */}
+        <PhaseStepper
+          currentPhase={currentPhase}
+          onPhaseClick={handlePhaseClick}
+          isPhaseClickable={isPhaseClickable}
+        />
+
+        {/* ── Setup Card — only while no job is running ── */}
+        {!job && (
         <div className="card shadow-sm mb-3">
-          <div className="card-header d-flex align-items-center justify-content-between">
+          <div className="card-header">
             <span className="fw-semibold">
-              <i className="bi bi-arrow-left-right me-2 text-primary"></i>Sync Setup
+              {wizardStep === 1 ? (
+                <><i className="bi bi-collection-play me-2 text-primary"></i>Choose the playlists to sync</>
+              ) : (
+                <><i className="bi bi-arrow-left-right me-2 text-primary"></i>Set how the playlists sync</>
+              )}
             </span>
-            {job && (
-              <button className="btn btn-sm btn-outline-secondary" onClick={handleReset}>
-                <i className="bi bi-arrow-counterclockwise me-1"></i>New sync
-              </button>
-            )}
           </div>
           <div className="card-body">
-            <StepIndicator
-              currentStep={wizardStep}
-              onStepClick={setWizardStep}
-              selectedCount={selectedPlaylists.length}
-            />
 
             {/* ── STEP 1: Select Playlists ── */}
             {wizardStep === 1 && (
               <div>
+                <p className="text-muted small mb-3">
+                  Browse your connected accounts and tick every playlist you want to include —
+                  from one or several platforms. You'll set which is source and which is destination next.
+                </p>
                 <div className="row g-3 align-items-start">
                   {/* Account selector */}
                   <div className="col-md-4">
@@ -1348,7 +1865,7 @@ export default function SyncPage() {
                         return (
                           <span
                             key={plKey(p)}
-                            className="badge rounded-pill bg-light border d-flex align-items-center gap-1 py-2 px-3"
+                            className={`badge rounded-pill bg-light border d-flex align-items-center gap-1 py-2 px-3 ${meta.color}`}
                           >
                             <i className={`bi ${meta.icon} ${meta.color}`}></i>
                             <span className="small">{meta.label} · {p.playlist_name}</span>
@@ -1489,7 +2006,9 @@ export default function SyncPage() {
                   </div>
                   <button
                     className="btn btn-danger"
-                    disabled={jobLoading || !canStart}
+                    // Prevent starting another job while the current one is active.
+                    // Users can click "New sync" to clear and edit safely.
+                    disabled={jobLoading || !canStart || !!job}
                     onClick={handleStartSync}
                   >
                     {jobLoading ? (
@@ -1509,6 +2028,7 @@ export default function SyncPage() {
             )}
           </div>
         </div>
+        )}
 
         {/* ── Active Job View ── */}
         {job && (
@@ -1516,14 +2036,10 @@ export default function SyncPage() {
             <div className="card-header d-flex align-items-center justify-content-between">
               <span className="fw-semibold">
                 <i className="bi bi-arrow-repeat me-2 text-primary"></i>
-                {job.playlist_name}
-                {job.source_from && job.source_to && (
-                  <span className="ms-2 small fw-normal text-muted">
-                    <i className={`bi ${sourceMeta(job.source_from.source_type).icon} ${sourceMeta(job.source_from.source_type).color} me-1`}></i>
-                    {job.source_from.name}
-                    <i className="bi bi-arrow-right mx-2"></i>
-                    <i className={`bi ${sourceMeta(job.source_to.source_type).icon} ${sourceMeta(job.source_to.source_type).color} me-1`}></i>
-                    {job.source_to.name}
+                {job.name || job.playlist_name || `Sync #${job.id}`}
+                {tracks.length > 0 && (
+                  <span className="badge bg-secondary-subtle text-secondary border border-secondary-subtle rounded-pill ms-2" style={{ fontSize: '0.7rem' }}>
+                    {tracks.length} track{tracks.length !== 1 ? 's' : ''}
                   </span>
                 )}
               </span>
@@ -1532,6 +2048,16 @@ export default function SyncPage() {
                   <span className="spinner-border spinner-border-sm text-info" />
                 )}
                 <span className={`badge ${jobBadge.cls}`}>{jobBadge.label}</span>
+                {POLLING_STATUSES.has(job.status) && (
+                  <button
+                    className="btn btn-sm btn-outline-danger"
+                    onClick={() => dispatch(stopSyncJob(job.id))}
+                    title="Stop this sync"
+                  >
+                    <i className="bi bi-stop-fill me-1"></i>
+                    Stop
+                  </button>
+                )}
                 <a
                   href={`/api/sync/${job.id}/export/`}
                   className="btn btn-sm btn-outline-secondary"
@@ -1540,6 +2066,13 @@ export default function SyncPage() {
                 >
                   <i className="bi bi-file-earmark-excel me-1"></i>Export
                 </a>
+                <button
+                  className="btn btn-sm btn-outline-secondary"
+                  onClick={handleReset}
+                  title="Start a new sync (keeps this setup so you can adjust it)"
+                >
+                  <i className="bi bi-arrow-counterclockwise me-1"></i>New sync
+                </button>
               </div>
             </div>
 
@@ -1550,21 +2083,44 @@ export default function SyncPage() {
                   {job.error_message}
                 </div>
               )}
+              <SyncFlowSummary job={job} />
               <JobProgress job={job} />
-              {!isMultiDestinationJob && unconfirmedMatchCount > 0 && (
-                <div className="d-flex justify-content-end mb-2">
-                  <button
-                    className="btn btn-sm btn-success"
-                    onClick={() => dispatch(confirmAllTracks(job.id))}
-                  >
-                    <i className="bi bi-check-all me-1"></i>
-                    Validate All ({unconfirmedMatchCount})
-                  </button>
+
+              {job.status === 'analyzing' && (
+                <div className="alert alert-info d-flex align-items-center gap-2 py-2 small mb-3">
+                  <span className="spinner-border spinner-border-sm flex-shrink-0" />
+                  <span>
+                    Matching tracks automatically — each song is looked up on the destination(s) using
+                    audio analysis and your past confirmations.
+                  </span>
+                </div>
+              )}
+
+              {tracks.length > 0 && (job.status === 'ready' || job.status === 'failed') && (
+                <div className="d-flex align-items-start justify-content-between gap-3 mb-3">
+                  <div className="small text-muted">
+                    <div className="fw-semibold text-body mb-1">
+                      <i className="bi bi-check2-square me-1 text-primary"></i>Review the matches
+                    </div>
+                    Matches are found automatically. Confirmed rows are ready to sync — for anything{' '}
+                    <span className="text-warning">uncertain</span> or{' '}
+                    <span className="text-danger">not found</span>, pick an alternative, paste a link or upload it,
+                    then apply the sync below.
+                  </div>
+                  {!isMultiDestinationJob && unconfirmedMatchCount > 0 && (
+                    <button
+                      className="btn btn-sm btn-success flex-shrink-0"
+                      onClick={() => dispatch(confirmAllTracks(job.id))}
+                    >
+                      <i className="bi bi-check-all me-1"></i>
+                      Confirm all ({unconfirmedMatchCount})
+                    </button>
+                  )}
                 </div>
               )}
             </div>
 
-            {tracks.length > 0 && !isMultiDestinationJob && (
+            {displayTracks.length > 0 && !isMultiDestinationJob && (
               <div className="table-responsive">
                 <table className="table table-sm table-hover align-middle mb-0">
                   <thead className="table-light">
@@ -1579,7 +2135,7 @@ export default function SyncPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {tracks.map((track) => (
+                    {displayTracks.map((track) => (
                       <TrackRow
                         key={track.id}
                         track={track}
@@ -1594,13 +2150,13 @@ export default function SyncPage() {
               </div>
             )}
 
-            {tracks.length > 0 && isMultiDestinationJob && (
+            {displayTracks.length > 0 && isMultiDestinationJob && (
               <div className="table-responsive">
                 <table className="table table-sm table-hover align-middle mb-0">
                   <thead className="table-light">
                     <tr>
                       <th style={{ width: 44 }}></th>
-                      <th>Track</th>
+                      <th>Source track</th>
                       <th style={{ width: 60 }}>Duration</th>
                       {destinationPlaylists.map((dest) => {
                         const meta = sourceMeta(dest.source.source_type)
@@ -1623,7 +2179,7 @@ export default function SyncPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {tracks.map((track) => (
+                    {displayTracks.map((track) => (
                       <MultiDestinationTrackRow
                         key={track.id}
                         track={track}
@@ -1638,15 +2194,23 @@ export default function SyncPage() {
               </div>
             )}
 
-            {tracks.length === 0 && job.status === 'analyzing' && (
+            {displayTracks.length === 0 && job.status === 'analyzing' && (
               <div className="card-body text-center text-muted py-4">
                 <span className="spinner-border spinner-border-sm me-2" />
-                Fetching tracks and searching {targetMeta?.label ?? 'target'}…
+                Matching in progress — tracks appear here as soon as they're matched…
+              </div>
+            )}
+
+            {isAnalyzing && displayTracks.length > 0 && tracks.length > displayTracks.length && (
+              <div className="card-body py-2 text-center text-muted small border-top">
+                <span className="spinner-border spinner-border-sm me-2" style={{ width: 12, height: 12 }} />
+                {tracks.length - displayTracks.length} track{tracks.length - displayTracks.length !== 1 ? 's' : ''} still being matched —
+                unmatched ones will be listed when the analysis finishes.
               </div>
             )}
 
             {/* ── Push to Playlist panel ── */}
-            {(job.status === 'ready' || job.status === 'done') && (
+            {(job.status === 'ready' || job.status === 'done' || job.status === 'syncing') && (
               <PushToPlaylist
                 job={job}
                 targetPlaylists={targetPlaylists}

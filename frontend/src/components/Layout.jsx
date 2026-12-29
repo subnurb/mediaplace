@@ -145,8 +145,7 @@ export default function Layout({ children }) {
           >
             <i className="bi bi-list fs-5"></i>
           </button>
-
-          <NavLink className="navbar-brand" to="/">
+          <NavLink className="navbar-brand d-flex align-items-center d-lg-none" to="/">
             <i className="bi bi-play-circle-fill text-danger me-2"></i>
             <span className="fw-bold">MediaPlace</span>
           </NavLink>
@@ -203,8 +202,8 @@ export default function Layout({ children }) {
       <aside className="app-sidebar bg-body-secondary shadow">
         <div className="sidebar-brand">
           <NavLink to="/" className="brand-link px-3 py-3 d-flex align-items-center gap-2">
-            <i className="bi bi-music-note-beamed fs-4 text-danger"></i>
-            <span className="brand-text fw-bold">MP3 → YouTube</span>
+            <i className="bi bi-play-circle-fill fs-4 text-danger"></i>
+            <span className="brand-text fw-bold">MediaPlace</span>
           </NavLink>
         </div>
 

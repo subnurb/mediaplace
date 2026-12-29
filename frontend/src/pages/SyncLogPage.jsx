@@ -133,12 +133,18 @@ function JobCard({ job, onResume }) {
   const hasUnsynced = job.unsynced_tracks?.length > 0
   const needsAttention = hasUnsynced || ['ready', 'pending', 'failed'].includes(job.status)
 
+  const syncPlaylists = job.sync_playlists || []
+  const sourcePlaylists = syncPlaylists.filter((p) => p.role === 'source' || p.role === 'both')
+  const destSummaries = job.destination_summaries || []
+
   return (
     <div className={`card shadow-sm mb-3 ${needsAttention ? 'border-warning' : ''}`}>
       <div className="card-header d-flex align-items-start justify-content-between gap-2 flex-wrap">
         <div className="flex-grow-1 min-width-0">
           <div className="d-flex align-items-center gap-2 flex-wrap">
-            <span className="fw-semibold text-truncate">{job.playlist_name}</span>
+            <span className="fw-semibold text-truncate">
+              {job.name || job.playlist_name || 'Sync job'}
+            </span>
             <span className={`badge ${statusBadge.cls}`} style={{ fontSize: '0.72rem' }}>{statusBadge.label}</span>
             {needsAttention && !['done', 'syncing'].includes(job.status) && (
               <span className="badge bg-warning-subtle text-warning border border-warning-subtle" style={{ fontSize: '0.68rem' }}>
@@ -146,14 +152,32 @@ function JobCard({ job, onResume }) {
               </span>
             )}
           </div>
-          <div className="small text-muted mt-1">
-            <i className={`bi ${fromMeta.icon} ${fromMeta.color} me-1`}></i>
-            {job.source_from?.name ?? fromMeta.label}
-            <i className="bi bi-arrow-right mx-2"></i>
-            <i className={`bi ${toMeta.icon} ${toMeta.color} me-1`}></i>
-            {job.source_to?.name ?? toMeta.label}
-            <span className="ms-3 text-muted">{fmtDate(job.created_at)}</span>
-          </div>
+          {syncPlaylists.length === 0 ? (
+            <div className="small text-muted mt-1">
+              <i className={`bi ${fromMeta.icon} ${fromMeta.color} me-1`}></i>
+              {job.source_from?.name ?? fromMeta.label}
+              <i className="bi bi-arrow-right mx-2"></i>
+              <i className={`bi ${toMeta.icon} ${toMeta.color} me-1`}></i>
+              {job.source_to?.name ?? toMeta.label}
+              <span className="ms-3 text-muted">{fmtDate(job.created_at)}</span>
+            </div>
+          ) : (
+            <div className="small text-muted mt-1">
+              {sourcePlaylists.length > 0 && (
+                <>
+                  <i className="bi bi-collection-play me-1"></i>
+                  Sources:&nbsp;
+                  {sourcePlaylists.map((p, idx) => (
+                    <span key={p.id}>
+                      {p.source.name} · {p.playlist_name || p.playlist_id || '—'}
+                      {idx < sourcePlaylists.length - 1 ? ', ' : ''}
+                    </span>
+                  ))}
+                </>
+              )}
+              <span className="ms-3">{fmtDate(job.created_at)}</span>
+            </div>
+          )}
           {job.status === 'failed' && job.error_message && (
             <div className="small text-danger mt-1">
               <i className="bi bi-exclamation-triangle me-1"></i>
@@ -192,6 +216,27 @@ function JobCard({ job, onResume }) {
             Pushed to <strong>"{job.target_playlist_name}"</strong> · {fmtDate(job.pushed_at)}
           </div>
         )}
+        {destSummaries.length > 0 && (
+          <div className="mt-2 small">
+            {destSummaries.map((d) => {
+              const meta = sourceMeta(d.source.source_type)
+              return (
+                <div key={d.id} className="d-flex align-items-center justify-content-between">
+                  <div>
+                    <i className={`bi ${meta.icon} ${meta.color} me-1`}></i>
+                    {d.source.name}
+                    {d.playlist_name && <> · {d.playlist_name}</>}
+                  </div>
+                  {d.unsynced_count > 0 && (
+                    <span className="badge bg-warning-subtle text-warning border border-warning-subtle" style={{ fontSize: '0.68rem' }}>
+                      {d.unsynced_count} unsynced
+                    </span>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
 
         {/* Unsynced tracks toggle */}
         {hasUnsynced && (
@@ -226,7 +271,7 @@ export default function SyncLogPage() {
   async function handleResume(jobId) {
     const result = await dispatch(loadJob(jobId))
     if (result.meta.requestStatus === 'fulfilled') {
-      navigate('/sync')
+      navigate(`/sync/${jobId}`)
     }
   }
 

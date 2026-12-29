@@ -10,7 +10,15 @@ export const fetchPlaylists = createAsyncThunk(
       const res = await api.get(`/sources/${sourceId}/playlists/`)
       return { sourceId, playlists: res.data.playlists }
     } catch (err) {
-      return rejectWithValue(err.response?.data?.error || 'Failed to load playlists')
+      const raw = err.response?.data?.error || ''
+      // Special case: Spotify Premium required for playlist API
+      if (typeof raw === 'string' && raw.includes('Active premium subscription required for the owner of the app')) {
+        return rejectWithValue(
+          'Spotify requires an active Premium subscription on the Spotify account that owns this app before playlists can be fetched. ' +
+          'If you just upgraded, it can take a few hours before requests are allowed again.',
+        )
+      }
+      return rejectWithValue(raw || 'Failed to load playlists')
     }
   },
 )
@@ -120,10 +128,13 @@ export const rejectTrack = createAsyncThunk(
 
 export const pushToPlaylist = createAsyncThunk(
   'sync/push',
-  async ({ jobId, targetPlaylistId, newPlaylistName, destinationId }, { rejectWithValue }) => {
+  async ({ jobId, targetPlaylistId, newPlaylistName, destinationId, destinations }, { rejectWithValue }) => {
     try {
       let body
-      if (destinationId !== undefined) {
+      if (Array.isArray(destinations) && destinations.length > 0) {
+        // Multi-destination batch payload
+        body = { destinations }
+      } else if (destinationId !== undefined) {
         // New multi-destination payload: one destination object per call
         body = {
           destinations: [
@@ -209,6 +220,18 @@ export const resolveTrackUrl = createAsyncThunk(
   },
 )
 
+export const stopSyncJob = createAsyncThunk(
+  'sync/stopJob',
+  async (jobId, { rejectWithValue }) => {
+    try {
+      const res = await api.post(`/sync/${jobId}/stop/`)
+      return res.data
+    } catch (err) {
+      return rejectWithValue(err.response?.data?.error || 'Failed to stop sync')
+    }
+  },
+)
+
 export const fetchSyncLog = createAsyncThunk(
   'sync/fetchLog',
   async (_, { rejectWithValue }) => {
@@ -242,6 +265,18 @@ export const rejectMatch = createAsyncThunk(
       return res.data
     } catch (err) {
       return rejectWithValue(err.response?.data?.error || 'Reject failed')
+    }
+  },
+)
+
+export const unconfirmMatch = createAsyncThunk(
+  'sync/unconfirmMatch',
+  async ({ jobId, matchId }, { rejectWithValue }) => {
+    try {
+      const res = await api.post(`/sync/${jobId}/matches/${matchId}/unconfirm/`)
+      return res.data
+    } catch (err) {
+      return rejectWithValue(err.response?.data?.error || 'Unconfirm failed')
     }
   },
 )
@@ -394,7 +429,21 @@ const syncSlice = createSlice({
 
       .addCase(confirmTrack.fulfilled, (state, action) => {
         if (state.job?.tracks) {
-          state.job.tracks = replaceTrack(state.job.tracks, action.payload)
+          const updated = action.payload
+          const targetId = updated.target_video_id
+          state.job.tracks = state.job.tracks.map((t) => {
+            // Replace the explicitly updated track
+            if (t.id === updated.id) {
+              return updated
+            }
+            // Mirror backend auto-confirm: mark sibling tracks that resolved to
+            // the same target on this platform as confirmed so the UI updates
+            // immediately without waiting for polling.
+            if (targetId && t.target_video_id === targetId) {
+              return { ...t, user_feedback: 'confirmed', status: 'matched' }
+            }
+            return t
+          })
         }
       })
       .addCase(confirmTrack.rejected, (state, action) => {
@@ -421,7 +470,20 @@ const syncSlice = createSlice({
 
       .addCase(unconfirmTrack.fulfilled, (state, action) => {
         if (state.job?.tracks) {
-          state.job.tracks = replaceTrack(state.job.tracks, action.payload)
+          const updated = action.payload
+          const targetId = updated.target_video_id
+          state.job.tracks = state.job.tracks.map((t) => {
+            // Replace the explicitly updated track
+            if (t.id === updated.id) {
+              return updated
+            }
+            // Mirror backend auto-unconfirm: clear confirmation on sibling
+            // tracks that point to the same target so UI updates immediately.
+            if (targetId && t.target_video_id === targetId) {
+              return { ...t, user_feedback: '' }
+            }
+            return t
+          })
         }
       })
       .addCase(unconfirmTrack.rejected, (state, action) => {
@@ -484,13 +546,41 @@ const syncSlice = createSlice({
         state.error = action.payload
       })
 
+      // stopSyncJob — stop a running sync
+      .addCase(stopSyncJob.fulfilled, (state, action) => {
+        if (state.job) {
+          const { status, error_message } = action.payload || {}
+          state.job = {
+            ...state.job,
+            status: status || 'failed',
+            error_message: error_message || state.job.error_message,
+          }
+        }
+      })
+      .addCase(stopSyncJob.rejected, (state, action) => {
+        state.error = action.payload
+      })
+
       // Match-level updates for multi-destination jobs
       .addCase(confirmMatch.fulfilled, (state, action) => {
         const updated = action.payload
         if (state.job?.tracks) {
           for (const track of state.job.tracks) {
             if (track.destination_matches) {
-              track.destination_matches = replaceMatch(track.destination_matches, updated)
+              const targetId = updated.target_video_id
+              track.destination_matches = track.destination_matches.map((m) => {
+                // Replace the explicitly updated match
+                if (m.id === updated.id) {
+                  return updated
+                }
+                // Mirror backend auto-confirm for multi-destination: confirm
+                // sibling matches with the same target so UI reflects it
+                // immediately across playlists for this platform.
+                if (targetId && m.target_video_id === targetId) {
+                  return { ...m, user_feedback: 'confirmed', status: 'matched' }
+                }
+                return m
+              })
             }
           }
         }
@@ -522,6 +612,31 @@ const syncSlice = createSlice({
         }
       })
       .addCase(selectMatchForDestination.rejected, (state, action) => {
+        state.error = action.payload
+      })
+      .addCase(unconfirmMatch.fulfilled, (state, action) => {
+        const updated = action.payload
+        if (state.job?.tracks) {
+          for (const track of state.job.tracks) {
+            if (track.destination_matches) {
+              const targetId = updated.target_video_id
+              track.destination_matches = track.destination_matches.map((m) => {
+                // Replace explicitly updated match
+                if (m.id === updated.id) {
+                  return updated
+                }
+                // Mirror backend auto-unconfirm: clear confirmation on sibling
+                // matches that share the same target.
+                if (targetId && m.target_video_id === targetId) {
+                  return { ...m, user_feedback: '' }
+                }
+                return m
+              })
+            }
+          }
+        }
+      })
+      .addCase(unconfirmMatch.rejected, (state, action) => {
         state.error = action.payload
       })
   },

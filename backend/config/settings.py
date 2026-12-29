@@ -83,6 +83,11 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # ── Private setting defaults (overridden by settings_private.py) ──────────────
 
+# Postgres in your local Docker setup rejects TIME ZONE 'UTC'. Use Etc/UTC
+# here so Django sends a value the server accepts.
+TIME_ZONE = "Etc/UTC"
+USE_TZ = True
+
 SECRET_KEY = "dev-secret-change-in-production-abc123xyz"
 
 # Frontend URL — where to redirect the browser after OAuth flows

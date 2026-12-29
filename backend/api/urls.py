@@ -48,6 +48,7 @@ urlpatterns = [
     path("sync/<int:job_id>/push/", sync_views.sync_push),
     path("sync/<int:job_id>/export/", sync_views.sync_export),
     path("sync/<int:job_id>/analyze/", sync_views.sync_analyze),
+    path("sync/<int:job_id>/stop/", sync_views.sync_stop),
     path("sync/<int:job_id>/tracks/<int:track_id>/upload/", sync_views.sync_upload_track),
     path("sync/<int:job_id>/tracks/<int:track_id>/skip/", sync_views.sync_skip_track),
     path("sync/<int:job_id>/confirm-all/", sync_views.sync_confirm_all),
@@ -56,6 +57,11 @@ urlpatterns = [
     path("sync/<int:job_id>/tracks/<int:track_id>/reject/", sync_views.sync_reject_track),
     path("sync/<int:job_id>/tracks/<int:track_id>/select/", sync_views.sync_select_match),
     path("sync/<int:job_id>/tracks/<int:track_id>/resolve-url/", sync_views.sync_resolve_url),
+    # Match-level endpoints for multi-destination jobs
+    path("sync/<int:job_id>/matches/<int:match_id>/confirm/", sync_views.sync_confirm_match),
+    path("sync/<int:job_id>/matches/<int:match_id>/unconfirm/", sync_views.sync_unconfirm_match),
+    path("sync/<int:job_id>/matches/<int:match_id>/reject/", sync_views.sync_reject_match),
+    path("sync/<int:job_id>/matches/<int:match_id>/select/", sync_views.sync_select_match_alt),
 
     # Library (cross-platform music library)
     path("library/", library_views.library_list),

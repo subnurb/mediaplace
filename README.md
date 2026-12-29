@@ -53,7 +53,41 @@ Tools (use sources)
 
 ### 1 — PostgreSQL
 
-Install and start PostgreSQL, then create the database and user:
+You can either run PostgreSQL **locally** or via **Docker**.
+
+#### Option A — Docker (recommandé pour le dev)
+
+Un fichier `docker-compose.yml` est fourni à la racine du projet.
+
+1. Démarrer la base :
+
+```bash
+cd mediaplace
+docker compose up -d db
+```
+
+Cela lance un conteneur Postgres avec :
+
+- DB : `mediaplace`
+- USER : `mediaplace`
+- PASSWORD : `mediaplace`
+- Port exposé : `5432` (localhost)
+
+2. Aligner les variables d’environnement pour Django (backend) :
+
+```bash
+export DB_NAME=mediaplace
+export DB_USER=mediaplace
+export DB_PASSWORD=mediaplace
+export DB_HOST=127.0.0.1
+export DB_PORT=5432
+```
+
+Ces variables correspondent aux valeurs utilisées par défaut dans `backend/config/settings.py`.
+
+#### Option B — PostgreSQL installé en local
+
+Installe et démarre PostgreSQL, puis crée la base et l’utilisateur :
 
 ```bash
 # macOS
@@ -66,7 +100,7 @@ sudo apt install postgresql postgresql-contrib
 sudo systemctl start postgresql
 ```
 
-Create the database and user:
+Crée la base et l’utilisateur :
 
 ```bash
 createdb mediaplace
@@ -75,19 +109,14 @@ psql -c "ALTER USER mediaplace WITH PASSWORD 'yourpassword';"
 psql -c "GRANT ALL PRIVILEGES ON DATABASE mediaplace TO mediaplace;"
 ```
 
-Add the credentials to `backend/config/settings_private.py` (copy from `settings_private.example.py`):
+Puis exporte les variables d’environnement côté backend :
 
-```python
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": "mediaplace",
-        "USER": "mediaplace",
-        "PASSWORD": "yourpassword",
-        "HOST": "localhost",
-        "PORT": "5432",
-    }
-}
+```bash
+export DB_NAME=mediaplace
+export DB_USER=mediaplace
+export DB_PASSWORD=yourpassword
+export DB_HOST=127.0.0.1
+export DB_PORT=5432
 ```
 
 ---
