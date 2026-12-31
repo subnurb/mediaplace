@@ -5,12 +5,15 @@ import logging
 import os
 import tempfile
 import threading
+import zipfile
 
-from django.http import JsonResponse
+from django.http import FileResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
 from api.models import (
+    CachedAudio,
+    DjTrack,
     LibraryEntry,
     LibraryPlaylist,
     SourceConnection,
@@ -32,18 +35,36 @@ logger = logging.getLogger(__name__)
 _fingerprinting_in_progress: set = set()
 _stop_requested: set = set()
 
+DJ_DATA_MAX_BYTES = 64 * 1024
+MATCH_TEMPO = 0.06  # the usual ±6 % range of a TEMPO slider
+
 
 # ── Library list ──────────────────────────────────────────────────────────────
 
-@require_login
-def library_list(request):
-    """GET /api/library/
-    Returns a paginated, filtered, sorted list of library tracks.
+def _key_name(track: dict) -> str:
+    """Same notation as the UI, in lower case: "a" is A major, "am" is A minor."""
+    return (track["key"] + ("m" if track["mode"] == "minor" else "")).lower()
+
+
+# ?sort=-bpm,key → by BPM downwards, then by key. Compared as shown in the table, or a second sort would never matter.
+SORTS = {
+    "title": lambda t: t["title"].lower(),
+    "artist": lambda t: t["artist"].lower(),
+    "duration_ms": lambda t: t["duration_ms"] and int(t["duration_ms"] / 1000 + 0.5),
+    "bpm": lambda t: t["bpm"] and int(t["bpm"] + 0.5),
+    "key": lambda t: t["key"] and (t["key"], t["mode"]),
+    "genre": lambda t: t["styles"] and t["styles"][0][0],
+    "subgenre": lambda t: next((sub for _, sub in t["styles"] if sub), ""),
+    "platform": lambda t: (t["platform_count"], sorted({s["platform"] for s in t["sources"]})),
+    "playlist": lambda t: t["playlists"] and t["playlists"][0]["name"].lower(),
+}
+
+
+def _library_tracks(request) -> tuple[list[dict], dict[str, list[str]]]:
+    """Return (tracks matching the request's filters, sorted; all genres in the library with their sub-genres).
+
     Each item represents one unique recording (grouped by AudioFingerprint MBID).
     """
-    if request.method != "GET":
-        return JsonResponse({"error": "Method not allowed"}, status=405)
-
     user = request.user
 
     # Collect all LibraryEntry rows for this user
@@ -52,6 +73,7 @@ def library_list(request):
         .filter(library_playlist__user=user)
         .select_related(
             "track_source__fingerprint",
+            "track_source__cached_audio",
             "library_playlist__source",
         )
     )
@@ -85,6 +107,7 @@ def library_list(request):
                 "bpm": fp.bpm if fp else None,
                 "key": fp.key if fp else "",
                 "mode": fp.mode if fp else "",
+                "styles": fp.styles if fp else [],
                 "isrcs": fp.isrcs if fp else [],
                 "mbid": fp.mbid if fp else "",
                 "shazam_id": fp.shazam_id if fp else "",
@@ -92,6 +115,8 @@ def library_list(request):
                 "shazam_spotify_uri": fp.shazam_spotify_uri if fp else "",
                 "shazam_cover_url": fp.shazam_cover_url if fp else "",
                 "has_fingerprint": fp is not None,
+                "audio_path": "",
+                "audio_source_id": None,  # TrackSource that owns audio_path
                 "sources": {},   # platform+source_id → {platform, url, source_name}
                 "playlists": {},  # lp_id → {id, name, platform}
             }
@@ -104,6 +129,10 @@ def library_list(request):
             grp["duration_ms"] = ts.duration_ms
         if not grp["artwork_url"] and ts.artwork_url:
             grp["artwork_url"] = ts.artwork_url
+
+        if not grp["audio_path"] and hasattr(ts, "cached_audio"):
+            grp["audio_path"] = ts.cached_audio.file_path
+            grp["audio_source_id"] = ts.id
 
         # Add this platform source
         src_key = f"{ts.platform}:{ts.track_id}"
@@ -155,7 +184,8 @@ def library_list(request):
             canon["key"] = child["key"]
         if not canon["mode"] and child["mode"]:
             canon["mode"] = child["mode"]
-        for field in ("shazam_id", "shazam_genre", "shazam_spotify_uri", "shazam_cover_url"):
+        for field in ("styles", "shazam_id", "shazam_genre", "shazam_spotify_uri", "shazam_cover_url",
+                      "audio_path", "audio_source_id"):
             if not canon.get(field) and child.get(field):
                 canon[field] = child[field]
         merged_away.add(child_key)
@@ -202,6 +232,9 @@ def library_list(request):
         grp["playlists"] = list(grp["playlists"].values())
         grp["platform_count"] = len(grp["sources"])
 
+    pairs = {(g, s) for r in results for g, s in r["styles"]}
+    genres = {genre: sorted(s for g, s in pairs if g == genre and s) for genre in sorted({g for g, _ in pairs})}
+
     # ── Filters ──────────────────────────────────────────────────────────────
     q = request.GET.get("q", "").strip().lower()
     platform = request.GET.get("platform", "").strip()
@@ -210,6 +243,10 @@ def library_list(request):
     bpm_max = request.GET.get("bpm_max", "")
     key_filter = request.GET.get("key", "").strip()
     mode_filter = request.GET.get("mode", "").strip()
+    genre = request.GET.get("genre", "").strip()
+    subgenre = request.GET.get("subgenre", "").strip()
+    match_bpm = request.GET.get("match_bpm", "")
+    match_keys = {k for k in request.GET.get("match_keys", "").lower().split(",") if k}
 
     if q:
         results = [r for r in results if q in r["title"].lower() or q in r["artist"].lower()]
@@ -234,24 +271,44 @@ def library_list(request):
         except ValueError:
             pass
     if key_filter:
-        results = [r for r in results if r["key"].lower() == key_filter.lower()]
+        results = [r for r in results if _key_name(r) == key_filter.lower()]
     if mode_filter:
         results = [r for r in results if r["mode"].lower() == mode_filter.lower()]
+    if match_bpm:  # MATCH of the DJ decks: close enough to be mixed, also at half or double tempo
+        try:
+            target = float(match_bpm)
+            results = [r for r in results if r["bpm"]
+                       and any(abs(r["bpm"] * ratio - target) <= target * MATCH_TEMPO for ratio in (0.5, 1, 2))]
+        except ValueError:
+            pass
+    if match_keys:
+        results = [r for r in results if _key_name(r) in match_keys]
+    if genre or subgenre:
+        # Both levels on the same pair: a few sub-genres exist under two genres (Ska, Hardcore)
+        results = [r for r in results
+                   if any(genre in ("", g) and subgenre in ("", s) for g, s in r["styles"])]
 
     # ── Sort ──────────────────────────────────────────────────────────────────
-    sort = request.GET.get("sort", "title").strip()
-    reverse = sort.startswith("-")
-    sort_key = sort.lstrip("-")
+    results.sort(key=SORTS["title"])
+    # Least important first: each sort keeps the order of the previous one between equal tracks
+    for sort in reversed(request.GET.get("sort", "").split(",")):
+        value = SORTS.get(sort.lstrip("-"))
+        if value:
+            known = [r for r in results if value(r)]
+            known.sort(key=value, reverse=sort.startswith("-"))
+            results = known + [r for r in results if not value(r)]  # nothing to sort by: last, in both directions
+    return results, genres
 
-    def _sort_val(r):
-        v = r.get(sort_key)
-        if v is None:
-            return (1, "")  # nulls last
-        if isinstance(v, str):
-            return (0, v.lower())
-        return (0, v)
 
-    results.sort(key=_sort_val, reverse=reverse)
+@require_login
+def library_list(request):
+    """GET /api/library/ — paginated, filtered, sorted list of library tracks."""
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    results, genres = _library_tracks(request)
+    # Server paths stay on the server: the client only gets the count
+    downloadable = sum(bool(r.pop("audio_path")) for r in results)
 
     # ── Pagination ────────────────────────────────────────────────────────────
     try:
@@ -269,7 +326,72 @@ def library_list(request):
         "page": page,
         "page_size": page_size,
         "pages": max(1, (total + page_size - 1) // page_size),
+        "genres": genres,
+        "downloadable": downloadable,
     })
+
+
+def _zip_response(paths, name: str):
+    """ZIP download of the given audio files; 404 when none of them is on disk."""
+    paths = [p for p in paths if os.path.isfile(p)]
+    if not paths:
+        return JsonResponse({"error": "No audio downloaded for this selection yet"}, status=404)
+
+    # shortcut: the whole ZIP is built on disk before sending, stream it if selections reach several GB
+    archive = tempfile.TemporaryFile()
+    with zipfile.ZipFile(archive, "w") as zf:  # stored as is: MP3 does not compress
+        for path in paths:
+            zf.write(path, os.path.basename(path))
+    archive.seek(0)
+    safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in name)
+    return FileResponse(archive, as_attachment=True, filename=f"{safe_name}.zip")
+
+
+@require_login
+def library_download(request):
+    """GET /api/library/download/ — ZIP of the tracks matching the library_list filters."""
+    results, _ = _library_tracks(request)
+    return _zip_response([r["audio_path"] for r in results], "library")
+
+
+@require_login
+def library_track_audio(request, ts_id):
+    """GET /api/library/tracks/<ts_id>/audio/ — the downloaded file of one library track, for the DJ decks."""
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    audio = CachedAudio.objects.filter(
+        track_source_id=ts_id,
+        track_source__library_entries__library_playlist__user=request.user,
+    ).first()
+    if audio is None or not os.path.isfile(audio.file_path):
+        return JsonResponse({"error": "Not found"}, status=404)
+    return FileResponse(open(audio.file_path, "rb"))
+
+
+@csrf_exempt
+@require_login
+def library_track_dj(request, ts_id):
+    """GET/PUT /api/library/tracks/<ts_id>/dj/ — the user's cues, loops, beat grid and gain for one track."""
+    if request.method not in ("GET", "PUT"):
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    if not TrackSource.objects.filter(id=ts_id, library_entries__library_playlist__user=request.user).exists():
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    if request.method == "PUT":
+        if len(request.body) > DJ_DATA_MAX_BYTES:
+            return JsonResponse({"error": "Too large"}, status=413)
+        try:
+            data = json.loads(request.body)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            return JsonResponse({"error": "Invalid data"}, status=400)
+        DjTrack.objects.update_or_create(user=request.user, track_source_id=ts_id, defaults={"data": data})
+        return JsonResponse({"ok": True})
+
+    saved = DjTrack.objects.filter(user=request.user, track_source_id=ts_id).first()
+    return JsonResponse({"data": saved.data if saved else {}})
 
 
 # ── Library Settings ──────────────────────────────────────────────────────────
@@ -399,6 +521,21 @@ def library_settings_stop(request, playlist_id):
         _stop_requested.add(playlist_id)
 
     return JsonResponse(lp.to_dict())
+
+
+@require_login
+def library_settings_download(request, playlist_id):
+    """GET /api/library/settings/<id>/download/ — ZIP of the playlist's downloaded audio."""
+    try:
+        lp = LibraryPlaylist.objects.get(id=playlist_id, user=request.user)
+    except LibraryPlaylist.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    paths = (
+        lp.entries.filter(track_source__cached_audio__isnull=False)
+        .values_list("track_source__cached_audio__file_path", flat=True)
+    )
+    return _zip_response(paths, lp.playlist_name)
 
 
 # ── Per-track fingerprint endpoint ───────────────────────────────────────────
@@ -838,14 +975,14 @@ def _run_library_sync(library_playlist_id: int):
         if linked:
             logger.info("[library_sync] linked %d cross-platform pairs via SyncTrack matches", linked)
 
-        # ── Phase 2: fingerprint unanalyzed tracks ────────────────────────────
-        from api.sync_views import _get_or_build_fingerprint
+        # ── Phase 2: fingerprint unanalyzed tracks, retry missing downloads ───
+        from api.sync_views import _get_or_build_fingerprint, _get_or_download_audio
 
         unfingerprinted = list(
             TrackSource.objects
             .filter(
+                _Q(fingerprint__isnull=True) | _Q(cached_audio__isnull=True),
                 library_entries__library_playlist=lp,
-                fingerprint__isnull=True,
             )
             .exclude(url="")
         )
@@ -860,15 +997,19 @@ def _run_library_sync(library_playlist_id: int):
 
                 close_old_connections()
                 try:
-                    fp = _get_or_build_fingerprint(
-                        platform=ts.platform,
-                        track_id=ts.track_id,
-                        audio_url=ts.url,
-                        tmp_dir=tmp_dir,
-                        prefix=f"lib_{ts.id}",
-                    )
-                    if fp:
-                        logger.debug("[library_sync] fingerprinted ts=%s mbid=%s bpm=%s", ts.id, fp.mbid, fp.bpm)
+                    # Analysed from a snippet after a failed download: only the file is missing
+                    if ts.fingerprint_id:
+                        _get_or_download_audio(ts.platform, ts.track_id, ts.url)
+                    else:
+                        fp = _get_or_build_fingerprint(
+                            platform=ts.platform,
+                            track_id=ts.track_id,
+                            audio_url=ts.url,
+                            tmp_dir=tmp_dir,
+                            prefix=f"lib_{ts.id}",
+                        )
+                        if fp:
+                            logger.debug("[library_sync] fingerprinted ts=%s mbid=%s bpm=%s", ts.id, fp.mbid, fp.bpm)
                 except Exception as exc:
                     logger.warning("[library_sync] fingerprint failed ts=%s: %s", ts.id, exc)
 

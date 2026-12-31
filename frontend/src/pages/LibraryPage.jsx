@@ -7,8 +7,11 @@ import {
   fingerprintTrack,
   setLibraryFilters,
   setLibraryPage,
+  libraryParams,
+  toggleSort,
 } from '../store/librarySlice'
 import { Link } from 'react-router-dom'
+import { DjPanel, dragProps, KeyBadge, LoadButtons, MatchButton, TrackMarks } from '../components/dj/DjPanel'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -40,18 +43,6 @@ const PLATFORM_OPTIONS = [
   { value: 'youtube_publish', label: 'YouTube' },
   { value: 'spotify', label: 'Spotify' },
   { value: 'deezer', label: 'Deezer' },
-]
-
-const SORT_OPTIONS = [
-  { value: 'title',          label: 'Title A→Z' },
-  { value: '-title',         label: 'Title Z→A' },
-  { value: 'artist',         label: 'Artist A→Z' },
-  { value: '-artist',        label: 'Artist Z→A' },
-  { value: 'duration_ms',    label: 'Duration ↑' },
-  { value: '-duration_ms',   label: 'Duration ↓' },
-  { value: 'bpm',            label: 'BPM ↑' },
-  { value: '-bpm',           label: 'BPM ↓' },
-  { value: '-platform_count',label: 'Most Platforms' },
 ]
 
 // ── Platform badge (clickable link) ──────────────────────────────────────────
@@ -88,10 +79,12 @@ function TrackRow({ track, analyzing, analyzeAllRunning, onAnalyze }) {
     track.sources.some(s => s.fingerprinting) ||
     (analyzeAllRunning && needsAnalysis)
   const canAnalyze = needsAnalysis && track.sources.some(s => s.has_url)
+  const genres = [...new Set(track.styles.map(([genre]) => genre))]
 
   return (
-    <tr>
-      <td className="py-2 pe-2" style={{ width: 44 }}>
+    <tr {...dragProps(track)}>
+      <td className="py-1 ps-2"><LoadButtons track={track} /></td>
+      <td className="py-1 pe-2" style={{ width: 44 }}>
         {track.artwork_url
           ? <img src={track.artwork_url} alt="" width="36" height="36" className="rounded" style={{ objectFit: 'cover' }} />
           : <div className="bg-secondary rounded d-flex align-items-center justify-content-center" style={{ width: 36, height: 36 }}>
@@ -99,12 +92,12 @@ function TrackRow({ track, analyzing, analyzeAllRunning, onAnalyze }) {
             </div>
         }
       </td>
-      <td className="py-2">
-        <div className="fw-semibold text-truncate" style={{ maxWidth: 260 }}>{track.title || '—'}</div>
+      <td className="py-1">
+        <div className="fw-semibold text-truncate" style={{ maxWidth: 260 }}><TrackMarks track={track} />{track.title || '—'}</div>
         <div className="text-muted small text-truncate" style={{ maxWidth: 260 }}>{track.artist || '—'}</div>
       </td>
-      <td className="py-2 text-muted small text-end">{fmtDuration(track.duration_ms)}</td>
-      <td className="py-2 text-center" style={{ minWidth: 72 }}>
+      <td className="py-1 text-muted small text-end">{fmtDuration(track.duration_ms)}</td>
+      <td className="py-1 text-center" style={{ minWidth: 72 }}>
         {track.bpm ? (
           <span className="fw-semibold">{Math.round(track.bpm)}</span>
         ) : isFingerprinting ? (
@@ -122,18 +115,25 @@ function TrackRow({ track, analyzing, analyzeAllRunning, onAnalyze }) {
           <span className="text-muted">—</span>
         )}
       </td>
-      <td className="py-2 text-center">
+      <td className="py-1 text-center">
         {track.key
-          ? <span className="badge bg-secondary-subtle text-secondary border border-secondary-subtle" style={{ fontSize: '0.72rem' }}>
-              {track.key}{track.mode === 'minor' ? 'm' : ''}
-            </span>
+          ? <KeyBadge track={track} />
           : <span className="text-muted">—</span>
         }
       </td>
-      <td className="py-2">
+      <td className="py-1">
+        {genres.length > 0
+          ? genres.map(g => (
+              <span key={g} className="badge bg-primary-subtle text-primary border border-primary-subtle me-1" style={{ fontSize: '0.72rem' }}>{g}</span>
+            ))
+          : <span className="text-muted">—</span>
+        }
+        <div className="text-muted small">{track.styles.map(([, sub]) => sub).filter(Boolean).join(', ')}</div>
+      </td>
+      <td className="py-1">
         {track.sources.map(s => <PlatformBadge key={`${s.platform}:${s.track_id}`} source={s} />)}
       </td>
-      <td className="py-2 text-muted small">
+      <td className="py-1 text-muted small">
         {track.playlists.slice(0, 2).map(pl => (
           <span key={pl.id} className="d-block text-truncate" style={{ maxWidth: 140 }} title={pl.name}>
             {pl.name}
@@ -149,19 +149,34 @@ function TrackRow({ track, analyzing, analyzeAllRunning, onAnalyze }) {
 
 // ── Sort header ───────────────────────────────────────────────────────────────
 
-function SortHeader({ label, field, currentSort, onSort }) {
-  const isActive = currentSort === field || currentSort === `-${field}`
-  const isDesc = currentSort === `-${field}`
+/** Header cell of one or two sorts. A click goes from no sort to ascending, descending, then no sort again. */
+function SortHeader({ columns, sort, onSort, className = '' }) {
+  const sorts = sort.split(',').filter(Boolean)
   return (
     <th
-      className={`py-2 user-select-none ${isActive ? 'text-primary' : 'text-muted'}`}
-      style={{ cursor: 'pointer', fontWeight: 500, fontSize: '0.78rem', textTransform: 'uppercase', letterSpacing: '0.04em' }}
-      onClick={() => onSort(field)}
+      className={`py-2 text-nowrap text-muted ${className}`}
+      style={{ fontWeight: 500, fontSize: '0.78rem', textTransform: 'uppercase', letterSpacing: '0.04em' }}
     >
-      {label}
-      {isActive && (
-        <i className={`bi ms-1 ${isDesc ? 'bi-chevron-down' : 'bi-chevron-up'}`} style={{ fontSize: '0.7rem' }}></i>
-      )}
+      {columns.map(([field, label], i) => {
+        const rank = sorts.findIndex(s => s === field || s === `-${field}`) + 1
+        const isDesc = sorts[rank - 1] === `-${field}`
+        const next = !rank ? (sorts.length ? 'then sort by this' : 'sort by this') : isDesc ? 'remove this sort' : 'reverse the order'
+        return (
+          <React.Fragment key={field}>
+            {i > 0 && ' / '}
+            <button
+              type="button" className={`btn p-0 border-0 ${rank ? 'text-primary' : 'text-reset'}`}
+              style={{ font: 'inherit', letterSpacing: 'inherit', textTransform: 'inherit' }}
+              title={`Click: ${next}`} onClick={() => onSort(field)}
+              aria-label={rank ? `${label}, ${isDesc ? 'descending' : 'ascending'}, sort ${rank} of ${sorts.length}` : `${label}, not sorted`}
+            >
+              {label}
+              <i className={`bi ms-1 ${!rank ? 'bi-chevron-expand opacity-50' : isDesc ? 'bi-chevron-down' : 'bi-chevron-up'}`} style={{ fontSize: '0.7rem' }}></i>
+              {rank > 0 && sorts.length > 1 && <sup className="fw-bold">{rank}</sup>}
+            </button>
+          </React.Fragment>
+        )
+      })}
     </th>
   )
 }
@@ -170,9 +185,9 @@ function SortHeader({ label, field, currentSort, onSort }) {
 
 export default function LibraryPage() {
   const dispatch = useDispatch()
-  const { tracks, total, page, pages, loading, filters, trackedPlaylists } = useSelector(s => s.library)
+  const { tracks, total, page, pages, loading, filters, trackedPlaylists, genres, downloadable } = useSelector(s => s.library)
 
-  const [showFilters, setShowFilters] = useState(false)
+  const [showFilters, setShowFilters] = useState(true)
   // Set of canonical_ids currently being fingerprinted; '__analyze_all__' is a
   // special marker that keeps the poll alive while analyze-all is running.
   const [analyzingIds, setAnalyzingIds] = useState(new Set())
@@ -302,9 +317,7 @@ export default function LibraryPage() {
   }, [dispatch])
 
   const handleSort = useCallback(field => {
-    const currentSort = filters.sort
-    const newSort = currentSort === field ? `-${field}` : field
-    dispatch(setLibraryFilters({ sort: newSort }))
+    dispatch(setLibraryFilters({ sort: toggleSort(filters.sort, field) }))
   }, [dispatch, filters.sort])
 
   const handlePage = useCallback(p => {
@@ -312,7 +325,8 @@ export default function LibraryPage() {
   }, [dispatch])
 
   const hasFilters = filters.platform || filters.playlist_id || filters.bpm_min ||
-                     filters.bpm_max || filters.key || filters.mode
+                     filters.bpm_max || filters.key || filters.mode || filters.genre
+  const matching = Boolean(filters.match_bpm || filters.match_keys)
 
   // ── Empty state ──────────────────────────────────────────────────────────
 
@@ -335,49 +349,16 @@ export default function LibraryPage() {
   const endItem = Math.min(page * 50, total)
 
   return (
-    <div className="container-fluid py-3">
+    <div className="container-fluid py-2">
 
-      {/* ── Header ─────────────────────────────────────────────────────── */}
-      <div className="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
-        <div>
-          <h5 className="mb-0 fw-semibold">Library</h5>
-          {total > 0 && !loading && (
-            <small className="text-muted">{total} unique {total === 1 ? 'track' : 'tracks'}</small>
-          )}
-        </div>
-        <div className="d-flex gap-2 align-items-center flex-wrap">
-          {trackedPlaylists.some(p => p.syncing) && (
-            <span className="badge bg-info text-dark d-flex align-items-center gap-1">
-              <span className="spinner-border spinner-border-sm" role="status"></span>
-              Syncing…
-            </span>
-          )}
-          {analyzingIds.has('__analyze_all__') ? (
-            <span className="badge bg-primary-subtle text-primary border border-primary-subtle d-flex align-items-center gap-1">
-              <span className="spinner-border spinner-border-sm" role="status"></span>
-              Analyzing {analyzeAllCount} tracks…
-            </span>
-          ) : (
-            <button
-              className="btn btn-sm btn-outline-primary"
-              onClick={handleAnalyzeAll}
-              title="Analyze BPM & key for all unanalyzed tracks"
-            >
-              <i className="bi bi-activity me-1"></i>Analyze All
-            </button>
-          )}
-          <Link to="/library/settings" className="btn btn-sm btn-outline-secondary">
-            <i className="bi bi-gear me-1"></i>Settings
-          </Link>
-        </div>
-      </div>
+      <DjPanel />
 
       {/* ── Search + filter bar ─────────────────────────────────────────── */}
-      <div className="card mb-3 border-0 shadow-sm">
+      <div className="card mb-2 border-0 shadow-sm">
         <div className="card-body py-2 px-3">
           <div className="d-flex flex-wrap gap-2 align-items-center">
             {/* Search */}
-            <div className="position-relative flex-grow-1" style={{ minWidth: 200 }}>
+            <div className="position-relative" style={{ flex: '1 1 160px' }}>
               <i className="bi bi-search position-absolute text-muted" style={{ left: 10, top: '50%', transform: 'translateY(-50%)', fontSize: '0.85rem' }}></i>
               <input
                 type="text"
@@ -387,6 +368,9 @@ export default function LibraryPage() {
                 onChange={handleSearch}
               />
             </div>
+            {total > 0 && !loading && (
+              <small className="text-muted">{total} {total === 1 ? 'track' : 'tracks'}</small>
+            )}
 
             {/* Platform filter */}
             <select
@@ -400,18 +384,6 @@ export default function LibraryPage() {
               ))}
             </select>
 
-            {/* Sort */}
-            <select
-              className="form-select form-select-sm"
-              style={{ width: 'auto' }}
-              value={filters.sort}
-              onChange={e => handleFilterChange('sort', e.target.value)}
-            >
-              {SORT_OPTIONS.map(o => (
-                <option key={o.value} value={o.value}>{o.label}</option>
-              ))}
-            </select>
-
             {/* More filters toggle */}
             <button
               className={`btn btn-sm ${showFilters || hasFilters ? 'btn-primary' : 'btn-outline-secondary'}`}
@@ -420,15 +392,50 @@ export default function LibraryPage() {
               <i className="bi bi-sliders me-1"></i>Filters
               {hasFilters && <span className="badge bg-white text-primary ms-1" style={{ fontSize: '0.65rem' }}>●</span>}
             </button>
+
+            <MatchButton on={matching} onChange={match => dispatch(setLibraryFilters(match))} />
+
+            {trackedPlaylists.some(p => p.syncing) && (
+              <span className="badge bg-info text-dark d-flex align-items-center gap-1">
+                <span className="spinner-border spinner-border-sm" role="status"></span>
+                Syncing…
+              </span>
+            )}
+            {(hasFilters || matching || filters.q) && downloadable > 0 && (
+              <a
+                href={`/api/library/download/?${new URLSearchParams(libraryParams(filters))}`}
+                className="btn btn-sm btn-success"
+                title="Download the filtered tracks as a ZIP"
+              >
+                <i className="bi bi-download me-1"></i>Download ({downloadable})
+              </a>
+            )}
+            {analyzingIds.has('__analyze_all__') ? (
+              <span className="badge bg-primary-subtle text-primary border border-primary-subtle d-flex align-items-center gap-1">
+                <span className="spinner-border spinner-border-sm" role="status"></span>
+                Analyzing {analyzeAllCount} tracks…
+              </span>
+            ) : (
+              <button
+                className="btn btn-sm btn-outline-primary"
+                onClick={handleAnalyzeAll}
+                title="Analyze BPM & key for all unanalyzed tracks"
+              >
+                <i className="bi bi-activity me-1"></i>Analyze All
+              </button>
+            )}
+            <Link to="/library/settings" className="btn btn-sm btn-outline-secondary">
+              <i className="bi bi-gear me-1"></i>Settings
+            </Link>
           </div>
 
           {/* Expanded filter panel */}
           {showFilters && (
-            <div className="d-flex flex-wrap gap-3 mt-2 pt-2 border-top">
+            <div className="d-flex flex-wrap gap-3 mt-2">
               {/* Playlist filter */}
               <div>
-                <label className="form-label small text-muted mb-1">Playlist</label>
                 <select
+                  aria-label="Playlist"
                   className="form-select form-select-sm"
                   value={filters.playlist_id}
                   onChange={e => handleFilterChange('playlist_id', e.target.value)}
@@ -441,48 +448,84 @@ export default function LibraryPage() {
                 </select>
               </div>
 
+              {/* Genre filter, on two levels */}
+              <div>
+                <select
+                  aria-label="Genre"
+                  className="form-select form-select-sm"
+                  value={filters.genre}
+                  onChange={e => dispatch(setLibraryFilters({ genre: e.target.value, subgenre: '' }))}
+                  style={{ minWidth: 130 }}
+                >
+                  <option value="">All genres</option>
+                  {Object.keys(genres).map(g => <option key={g} value={g}>{g}</option>)}
+                </select>
+              </div>
+              <div>
+                {/* Picking a sub-genre also selects its genre */}
+                <select
+                  aria-label="Sub-genre"
+                  className="form-select form-select-sm"
+                  value={`${filters.genre}|${filters.subgenre}`}
+                  onChange={e => {
+                    const [genre, subgenre] = e.target.value.split('|')
+                    dispatch(setLibraryFilters({ genre, subgenre }))
+                  }}
+                  style={{ minWidth: 150 }}
+                >
+                  <option value={`${filters.genre}|`}>All sub-genres</option>
+                  {Object.entries(genres)
+                    .filter(([g, subs]) => subs.length > 0 && (!filters.genre || g === filters.genre))
+                    .map(([g, subs]) => (
+                      <optgroup key={g} label={g}>
+                        {subs.map(s => <option key={s} value={`${g}|${s}`}>{s}</option>)}
+                      </optgroup>
+                    ))}
+                </select>
+              </div>
+
               {/* BPM range */}
               <div>
-                <label className="form-label small text-muted mb-1">BPM</label>
                 <div className="d-flex align-items-center gap-1">
                   <input
                     type="number"
                     className="form-control form-control-sm"
-                    placeholder="Min"
+                    placeholder="BPM min"
+                    aria-label="BPM min"
                     value={filters.bpm_min}
                     onChange={e => handleFilterChange('bpm_min', e.target.value)}
-                    style={{ width: 70 }}
+                    style={{ width: 88 }}
                   />
                   <span className="text-muted">–</span>
                   <input
                     type="number"
                     className="form-control form-control-sm"
-                    placeholder="Max"
+                    placeholder="BPM max"
+                    aria-label="BPM max"
                     value={filters.bpm_max}
                     onChange={e => handleFilterChange('bpm_max', e.target.value)}
-                    style={{ width: 70 }}
+                    style={{ width: 88 }}
                   />
                 </div>
               </div>
 
               {/* Key filter */}
               <div>
-                <label className="form-label small text-muted mb-1">Key</label>
                 <select
+                  aria-label="Key"
                   className="form-select form-select-sm"
                   value={filters.key}
                   onChange={e => handleFilterChange('key', e.target.value)}
                   style={{ minWidth: 90 }}
                 >
-                  <option value="">Any</option>
+                  <option value="">Any key</option>
                   {KEY_OPTIONS.map(k => <option key={k} value={k}>{k}</option>)}
                 </select>
               </div>
 
               {/* Mode filter */}
               <div>
-                <label className="form-label small text-muted mb-1">Mode</label>
-                <div className="btn-group btn-group-sm">
+                <div className="btn-group btn-group-sm" role="group" aria-label="Mode">
                   {['', 'major', 'minor'].map(m => (
                     <button
                       key={m}
@@ -502,7 +545,7 @@ export default function LibraryPage() {
                   <button
                     className="btn btn-sm btn-outline-danger"
                     onClick={() => dispatch(setLibraryFilters({
-                      platform: '', playlist_id: '', bpm_min: '', bpm_max: '', key: '', mode: ''
+                      platform: '', playlist_id: '', bpm_min: '', bpm_max: '', key: '', mode: '', genre: '', subgenre: ''
                     }))}
                   >
                     <i className="bi bi-x-circle me-1"></i>Clear
@@ -524,11 +567,12 @@ export default function LibraryPage() {
         <div className="text-center py-5 text-muted">
           <i className="bi bi-search display-4 mb-3 d-block"></i>
           <p>No tracks match your filters.</p>
-          {hasFilters && (
+          {(hasFilters || matching) && (
             <button
               className="btn btn-sm btn-outline-secondary"
               onClick={() => dispatch(setLibraryFilters({
-                q: '', platform: '', playlist_id: '', bpm_min: '', bpm_max: '', key: '', mode: ''
+                q: '', platform: '', playlist_id: '', bpm_min: '', bpm_max: '', key: '', mode: '', genre: '', subgenre: '',
+                match_bpm: '', match_keys: '',
               }))}
             >
               Clear all filters
@@ -542,13 +586,15 @@ export default function LibraryPage() {
               <table className="table table-hover mb-0 align-middle">
                 <thead className="bg-light border-bottom">
                   <tr>
+                    <th style={{ width: 104 }}><span className="visually-hidden">Load on a deck</span></th>
                     <th style={{ width: 44 }}></th>
-                    <SortHeader label="Title / Artist" field="title" currentSort={filters.sort} onSort={handleSort} />
-                    <SortHeader label="Dur" field="duration_ms" currentSort={filters.sort} onSort={handleSort} />
-                    <SortHeader label="BPM" field="bpm" currentSort={filters.sort} onSort={handleSort} />
-                    <th className="text-muted text-center py-2" style={{ fontSize: '0.78rem', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 500 }}>Key</th>
-                    <th className="text-muted py-2" style={{ fontSize: '0.78rem', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 500 }}>Platforms</th>
-                    <th className="text-muted py-2" style={{ fontSize: '0.78rem', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 500 }}>Playlists</th>
+                    <SortHeader columns={[['title', 'Title'], ['artist', 'Artist']]} sort={filters.sort} onSort={handleSort} />
+                    <SortHeader columns={[['duration_ms', 'Dur']]} sort={filters.sort} onSort={handleSort} />
+                    <SortHeader columns={[['bpm', 'BPM']]} sort={filters.sort} onSort={handleSort} />
+                    <SortHeader columns={[['key', 'Key']]} sort={filters.sort} onSort={handleSort} className="text-center" />
+                    <SortHeader columns={[['genre', 'Genre'], ['subgenre', 'Sub-genre']]} sort={filters.sort} onSort={handleSort} />
+                    <SortHeader columns={[['platform', 'Platforms']]} sort={filters.sort} onSort={handleSort} />
+                    <SortHeader columns={[['playlist', 'Playlists']]} sort={filters.sort} onSort={handleSort} />
                   </tr>
                 </thead>
                 <tbody>

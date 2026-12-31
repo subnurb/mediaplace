@@ -5,6 +5,7 @@ import sourcesReducer from './sourcesSlice'
 import uiReducer from './uiSlice'
 import syncReducer from './syncSlice'
 import libraryReducer from './librarySlice'
+import djReducer from './djSlice'
 
 export default configureStore({
   reducer: {
@@ -14,5 +15,6 @@ export default configureStore({
     ui: uiReducer,
     sync: syncReducer,
     library: libraryReducer,
+    dj: djReducer,
   },
 })

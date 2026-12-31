@@ -65,7 +65,7 @@ backend/
 |---|---|---|---|---|
 | **Sources & Auth** | `SourceConnection`, `UserProfile` | — | — | `spotify_auth`, `soundcloud_auth`, `google_auth`, `youtube_uploader` |
 | **Sync** | `SyncJob`, `SyncTrack` | `domain.sync.services` | `api.sync_views` | `spotify_service`, `soundcloud_service`, `youtube_service`, `music_matcher` |
-| **Library** | `AudioFingerprint`, `TrackSource`, `LibraryPlaylist`, `LibraryEntry`, `LocalFingerprint` | `domain.library.services` | `api.library_views` | `acoustid_service`, `shazam_service`, `local_fingerprint_service` |
+| **Library** | `AudioFingerprint`, `TrackSource`, `LibraryPlaylist`, `LibraryEntry`, `LocalFingerprint` | `domain.library.services` | `api.library_views` | `acoustid_service`, `shazam_service`, `style_service`, `local_fingerprint_service` |
 | **Publishing** | `PendingJob` | — | `api.views` (job endpoints) | `video_creator`, `youtube_uploader` |
 
 ---

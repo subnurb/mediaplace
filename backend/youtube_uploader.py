@@ -35,7 +35,9 @@ def get_auth_url(user):
             "client_secrets.json not found. Download it from Google Cloud Console."
         )
     flow = Flow.from_client_secrets_file(
-        CLIENT_SECRETS_FILE, scopes=SCOPES, redirect_uri=_redirect_uri()
+        CLIENT_SECRETS_FILE, scopes=SCOPES, redirect_uri=_redirect_uri(),
+        # The callback builds a new Flow, so an auto-generated PKCE verifier would be lost.
+        autogenerate_code_verifier=False,
     )
     # state = "<user_id>.<random_token>"
     custom_state = f"{user.id}.{secrets.token_urlsafe(16)}"

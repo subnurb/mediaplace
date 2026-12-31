@@ -17,6 +17,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -53,12 +54,8 @@ from youtube_uploader import upload_video_for_source
 OUTPUT_DIR = settings.OUTPUT_DIR
 
 # yt-dlp needs a JavaScript runtime for YouTube format extraction.
-# Node.js ships at this path on macOS (Homebrew Intel); adjust if deployed elsewhere.
-_NODE_PATH = "/usr/local/bin/node"
-_YTDL_JS_OPTS: dict = (
-    {"js_runtimes": {"node": {"path": _NODE_PATH}}}
-    if os.path.exists(_NODE_PATH) else {}
-)
+# Node.js is looked up in PATH; the solver scripts come with yt-dlp[default].
+_YTDL_JS_OPTS: dict = {"js_runtimes": {"node": {}}}
 
 
 # ── Source-type dispatchers ───────────────────────────────────────────────────
@@ -381,6 +378,32 @@ def sync_detail(request, job_id):
 
 # ── Audio cache ───────────────────────────────────────────────────────────────
 
+def _rename_audio(path: str, artist: str, title: str) -> str:
+    """Rename a cached file to "Artist - Title.ext" and return its new path.
+
+    If another track already has that name, the current "<platform>_<id>" name is
+    appended in brackets. Without a title, or on failure, the file is left as is.
+    """
+    if not title:
+        return path
+    folder, (stem, ext) = os.path.dirname(path), os.path.splitext(os.path.basename(path))
+    label = yt_dlp.utils.sanitize_filename(" - ".join(filter(None, [artist, title])))
+    # File names are limited to 255 bytes; keep room for the bracketed id and extension.
+    label = label.encode()[:140].decode(errors="ignore").strip()
+    for name in (label, f"{label} [{stem}]"):
+        target = os.path.join(folder, name + ext)
+        try:
+            os.link(path, target)  # unlike rename, never overwrites another track's file
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            logger.warning("[audio_cache] could not rename %s: %s", path, exc)
+            return path
+        os.remove(path)
+        return target
+    return path
+
+
 def _get_or_download_audio(platform: str, track_id: str, url: str) -> str | None:
     """Return path to a full-quality cached audio file, downloading if not yet cached.
 
@@ -428,14 +451,20 @@ def _get_or_download_audio(platform: str, track_id: str, url: str) -> str | None
         }],
     }
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
-    except yt_dlp.utils.DownloadError as exc:
-        logger.warning("[audio_cache] download failed for %s: %s", url, exc)
-        # Don't return yet — postprocessor failures sometimes still produce a file
-    except Exception as exc:
-        logger.warning("[audio_cache] unexpected error for %s: %s", url, exc, exc_info=True)
+    for attempt in range(1, 4):
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
+            break
+        except yt_dlp.utils.DownloadError as exc:
+            logger.warning("[audio_cache] download failed for %s (try %d): %s", url, attempt, exc)
+            # YouTube randomly refuses some media URLs; a new attempt gets a fresh one.
+            if "HTTP Error 403" not in str(exc) or attempt == 3:
+                break  # Don't return yet — postprocessor failures sometimes still produce a file
+            time.sleep(2 * attempt)
+        except Exception as exc:
+            logger.warning("[audio_cache] unexpected error for %s: %s", url, exc, exc_info=True)
+            break
 
     # Find the downloaded/converted file (prefer .mp3, accept any extension)
     audio_path = None
@@ -452,6 +481,9 @@ def _get_or_download_audio(platform: str, track_id: str, url: str) -> str | None
 
     if not audio_path:
         return None
+
+    if ts:
+        audio_path = _rename_audio(audio_path, ts.artist, ts.title)
 
     # Persist to DB
     file_ext = os.path.splitext(audio_path)[1].lstrip(".")
@@ -524,11 +556,13 @@ def _get_or_build_fingerprint(platform: str, track_id: str,
     Analysis pipeline (all complementary):
       1. AcoustID + Chromaprint  → MBID, ISRCs, chromaprint string
       2. AcousticBrainz (or librosa fallback)  → BPM, key, mode
-      3. ShazamIO  → Shazam ID, title, artist, album, genre, Spotify URI
-      4. Local fingerprint (Dejavu-style)  → stored in LocalFingerprint table
+      3. Discogs-EffNet  → styles
+      4. ShazamIO  → Shazam ID, title, artist, album, genre, Spotify URI
+      5. Local fingerprint (Dejavu-style)  → stored in LocalFingerprint table
     """
     from acoustid_service import lookup_mbid, get_acousticbrainz_features, get_mbid_isrcs
     from music_matcher import analyze_audio_features, MATCH_ALGO_VERSION
+    from style_service import detect_styles
     from django.utils import timezone
 
     track_source = TrackSource.objects.filter(platform=platform, track_id=track_id).first()
@@ -566,6 +600,7 @@ def _get_or_build_fingerprint(platform: str, track_id: str,
             "isrcs": isrcs,
             "source": "acoustid",
             "algo_version": MATCH_ALGO_VERSION,
+            "styles": detect_styles(audio_path),
         }
         if ab_feat.get("bpm"):
             fp_data["bpm"] = ab_feat["bpm"]
@@ -601,6 +636,7 @@ def _get_or_build_fingerprint(platform: str, track_id: str,
             "chromaprint": chromaprint_str,
             "source": "librosa",
             "algo_version": MATCH_ALGO_VERSION,
+            "styles": detect_styles(audio_path),
         }
         if local_feat.get("tempo"):
             fp_data["bpm"] = local_feat["tempo"]
@@ -928,7 +964,7 @@ def _merge_fingerprints(fp_id_a: int, fp_id_b: int) -> int:
 
     Winner selection: prefer MBID → more feature coverage → lower id (first seen).
     The loser's TrackSources are re-pointed to the winner.  Missing BPM / key /
-    mode / ISRCs on the winner are filled in from the loser before deletion.
+    mode / styles / ISRCs on the winner are filled in from the loser before deletion.
     """
     try:
         fp_a = AudioFingerprint.objects.get(id=fp_id_a)
@@ -962,6 +998,9 @@ def _merge_fingerprints(fp_id_a: int, fp_id_b: int) -> int:
     if not winner.mode and loser.mode:
         winner.mode = loser.mode
         changed.append("mode")
+    if not winner.styles and loser.styles:
+        winner.styles = loser.styles
+        changed.append("styles")
     if not winner.isrcs and loser.isrcs:
         winner.isrcs = loser.isrcs
         changed.append("isrcs")
