@@ -3,17 +3,26 @@ import api from '../api/client'
 
 // ── Thunks ────────────────────────────────────────────────────────────────────
 
+/** Drop empty values, which the API would read as filters. */
+export function libraryParams(params) {
+  return Object.fromEntries(
+    Object.entries(params).filter(([, v]) => v !== '' && v !== null && v !== undefined)
+  )
+}
+
+/** No sort → ascending → descending → no sort. A new sort comes after the ones already chosen. */
+export function toggleSort(sort, field) {
+  const sorts = sort.split(',').filter(Boolean)
+  if (sorts.includes(field)) return sorts.map(s => (s === field ? `-${field}` : s)).join(',')
+  if (sorts.includes(`-${field}`)) return sorts.filter(s => s !== `-${field}`).join(',')
+  return [...sorts, field].join(',')
+}
+
 export const fetchLibrary = createAsyncThunk(
   'library/fetch',
   async ({ page = 1, filters = {} } = {}, { rejectWithValue }) => {
     try {
-      const params = { page, ...filters }
-      // Remove empty filter values
-      Object.keys(params).forEach(k => {
-        if (params[k] === '' || params[k] === null || params[k] === undefined) {
-          delete params[k]
-        }
-      })
+      const params = libraryParams({ page, ...filters })
       const res = await api.get('/library/', { params })
       return res.data
     } catch (err) {
@@ -126,8 +135,14 @@ const initialState = {
     bpm_max: '',
     key: '',
     mode: '',
-    sort: 'title',
+    genre: '',
+    subgenre: '',
+    match_bpm: '', // MATCH of the DJ decks
+    match_keys: '',
+    sort: '', // the most important first: '-bpm,key'. Without any, the API sorts by title
   },
+  genres: {},  // genre → its sub-genres
+  downloadable: 0,
   trackedPlaylists: [],
   settingsLoading: false,
   error: null,
@@ -167,6 +182,8 @@ const librarySlice = createSlice({
         state.total = action.payload.total
         state.page = action.payload.page
         state.pages = action.payload.pages
+        state.genres = action.payload.genres
+        state.downloadable = action.payload.downloadable
       })
       .addCase(fetchLibrary.rejected, (state, action) => {
         state.loading = false

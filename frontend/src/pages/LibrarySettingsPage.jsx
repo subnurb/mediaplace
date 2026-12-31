@@ -167,6 +167,17 @@ function TrackedPlaylistRow({ lp, onSync, onStop, onRemove }) {
           </div>
 
           <div className="d-flex align-items-center gap-2 flex-shrink-0">
+            {lp.downloaded_count > 0 && (
+              <a
+                href={`/api/library/settings/${lp.id}/download/`}
+                className="btn btn-sm btn-outline-success"
+                title={`Download ${lp.downloaded_count} of ${lp.track_count} tracks (ZIP)`}
+                aria-label={`Download ${lp.playlist_name}`}
+              >
+                <i className="bi bi-download"></i>
+              </a>
+            )}
+
             {lp.syncing ? (
               <button
                 className="btn btn-sm btn-outline-warning"
