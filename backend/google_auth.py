@@ -40,7 +40,9 @@ def get_login_url():
             "client_secrets.json not found. Download it from Google Cloud Console."
         )
     flow = Flow.from_client_secrets_file(
-        CLIENT_SECRETS_FILE, scopes=SCOPES, redirect_uri=_redirect_uri()
+        CLIENT_SECRETS_FILE, scopes=SCOPES, redirect_uri=_redirect_uri(),
+        # The callback builds a new Flow, so an auto-generated PKCE verifier would be lost.
+        autogenerate_code_verifier=False,
     )
     state = secrets.token_urlsafe(32)
     auth_url, _ = flow.authorization_url(

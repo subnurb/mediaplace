@@ -8,8 +8,9 @@ requests>=2.31
 rapidfuzz>=3.0
 musicbrainzngs>=0.7
 pyacoustid>=1.2
-yt-dlp
+yt-dlp[default]
 librosa
+onnxruntime
 numpy
 Pillow
 openpyxl

@@ -465,9 +465,9 @@ def _mb_lookup(title: str, artist: str) -> tuple:
 
 # ── Audio feature analysis (Level 3) ─────────────────────────────────────────
 
-# Krumhansl-Schmuckler key profiles
-_MAJOR_PROFILE = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
-_MINOR_PROFILE = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+# "edma" key profiles, derived from electronic dance music (Faraldo et al., used by Essentia)
+_MAJOR_PROFILE = [1.00, 0.29, 0.50, 0.40, 0.60, 0.56, 0.32, 0.80, 0.31, 0.45, 0.42, 0.39]
+_MINOR_PROFILE = [1.00, 0.31, 0.44, 0.58, 0.33, 0.49, 0.29, 0.78, 0.43, 0.29, 0.53, 0.32]
 _NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
@@ -522,8 +522,8 @@ def _load_audio_samples(audio_path: str, duration: int = 60):
     """Load audio samples as a numpy float32 array at 22050 Hz mono.
 
     Strategy:
-    1. Try soundfile directly (fast, works for WAV/FLAC/OGG).
-    2. Fall back to ffmpeg → WAV → soundfile (handles MP3 and other formats).
+    1. Try soundfile directly, on the middle of the track: intros and outros are often drums only.
+    2. Fall back to ffmpeg → WAV → soundfile (other formats), from the start of the track.
 
     Returns (y: np.ndarray, sr: int).  Raises on total failure.
     """
@@ -532,13 +532,13 @@ def _load_audio_samples(audio_path: str, duration: int = 60):
 
     # Fast path: soundfile handles WAV/FLAC/OGG without codecs
     try:
-        data, sr = sf.read(audio_path, dtype="float32", always_2d=False)
+        with sf.SoundFile(audio_path) as f:
+            sr = f.samplerate
+            max_samples = int(duration * sr)
+            f.seek(max(0, (f.frames - max_samples) // 2))
+            data = f.read(max_samples, dtype="float32")
         if data.ndim > 1:
             data = data.mean(axis=1)
-        # Trim to requested duration
-        max_samples = int(duration * sr)
-        if len(data) > max_samples:
-            data = data[:max_samples]
         return data, sr
     except Exception:
         pass  # fall through to ffmpeg
@@ -604,7 +604,18 @@ def _estimate_bpm(y, sr: int) -> float:
     else:
         best_lag = lag_min + peaks[int(np.argmax(acf_region[peaks]))]
 
-    tempo = fps * 60.0 / best_lag
+    # One lag step is about 3 BPM at 125 BPM, so time the same beat over up to 64 beats
+    beat = float(best_lag)
+    for n in (2, 4, 8, 16, 32, 64):
+        lag = int(round(beat * n))
+        if lag + 2 >= len(acf):
+            break
+        lag += int(np.argmax(acf[lag - 1: lag + 2])) - 1
+        left, mid, right = acf[lag - 1: lag + 2]
+        curve = left - 2 * mid + right
+        beat = (lag + (0.5 * (left - right) / curve if curve < 0 else 0)) / n
+
+    tempo = fps * 60.0 / beat
     # Octave correction: keep in 80–180 BPM range
     while tempo < 80:
         tempo *= 2
@@ -613,41 +624,35 @@ def _estimate_bpm(y, sr: int) -> float:
     return round(float(tempo), 1)
 
 
-def _chroma_stft(y, sr: int, n_fft: int = 4096, hop: int = 2048) -> "np.ndarray":
-    """Compute a 12-bin chromagram from audio samples without librosa.
+def _chroma_stft(y, sr: int, n_fft: int = 16384) -> "np.ndarray":
+    """Compute a 12-bin chromagram (C first) from audio samples without librosa.
 
-    Uses a manual STFT (numpy rfft) and maps frequency bins to chroma classes
-    by the standard A4=440 Hz piano formula.
+    Only 150-2000 Hz is used, where a semitone spans several FFT bins. Lower, a kick
+    drum always lands on the same few notes, which depend on the sample rate.
 
     Returns an (12, n_frames) array.
     """
     import numpy as np
+    from scipy.ndimage import median_filter
 
-    # Build STFT frames
-    n_frames = max(1, (len(y) - n_fft) // hop + 1)
-    window = np.hanning(n_fft)
-    chroma = np.zeros((12, n_frames), dtype=np.float32)
+    if len(y) < n_fft:
+        y = np.pad(y, (0, n_fft - len(y)))
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+    band = (freqs >= 150) & (freqs <= 2000)
+    # semitone class relative to A4=440 Hz; +9 shifts A→C
+    pitch = (np.round(12.0 * np.log2(freqs[band] / 440.0)).astype(int) + 9) % 12
 
-    # Frequency bin → chroma mapping (log2 relative to A4=440 Hz)
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)  # shape (n_fft//2 + 1,)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        # semitone class = round(12 * log2(f / 440)) % 12
-        # Shift by 9 semitones so bin 0 = C (C is 9 semitones below A4 in octave 4)
-        log_bins = 12.0 * np.log2(np.where(freqs > 0, freqs / 440.0, 1e-9))
-        chroma_bins = (np.round(log_bins).astype(int) + 9) % 12  # +9: A→C offset
-
-    for i in range(n_frames):
-        frame = y[i * hop: i * hop + n_fft]
-        if len(frame) < n_fft:
-            frame = np.pad(frame, (0, n_fft - len(frame)))
-        spectrum = np.abs(np.fft.rfft(frame * window)) ** 2
-        np.add.at(chroma[:, i], chroma_bins, spectrum)
-
-    return chroma
+    frames = np.lib.stride_tricks.sliding_window_view(y, n_fft)[:: n_fft // 2]
+    spectrum = np.abs(np.fft.rfft(frames * np.hanning(n_fft).astype(np.float32), axis=1))[:, band]
+    # Keep what stands out from its neighbours: notes are peaks, drums are broadband
+    spectrum = np.maximum(0, spectrum - median_filter(spectrum, size=(1, 31)))
+    # Mean, not sum: pitch classes do not all have the same number of bins
+    chroma = np.stack([spectrum[:, pitch == c].mean(axis=1) for c in range(12)])
+    return chroma / (chroma.max(axis=0, keepdims=True) + 1e-9)
 
 
 def analyze_audio_features(audio_path: str) -> dict:
-    """Extract BPM, key, mode and energy from first 60 seconds.
+    """Extract BPM, key, mode and energy from the middle two minutes.
 
     Pure numpy/scipy/soundfile implementation — no numba, no llvmlite.
     Works on any platform regardless of whether librosa.beat can be imported.
@@ -659,12 +664,12 @@ def analyze_audio_features(audio_path: str) -> dict:
         import numpy as np
         import soundfile  # noqa — verify it is installed
 
-        y, sr = _load_audio_samples(audio_path, duration=60)
+        y, sr = _load_audio_samples(audio_path, duration=120)
 
         # BPM via scipy autocorrelation (no numba)
         tempo = _estimate_bpm(y, sr)
 
-        # Key/mode via manual STFT chroma + Krumhansl profiles
+        # Key/mode via manual STFT chroma + key profiles
         chroma = _chroma_stft(y, sr)
         chroma_mean = chroma.mean(axis=1)
         # Normalise so profile correlation isn't dominated by level
@@ -733,7 +738,9 @@ THRESHOLD_UNCERTAIN = 0.55
 # v1 → v2: token_set_ratio for artist scoring; "topic" added to VEVO_RE.
 #           Handles "AURORA - Topic" auto-generated YouTube channels and
 #           real-name vs stage-name mismatches (e.g. "Aurora Aksnes" ↔ "AURORA").
-MATCH_ALGO_VERSION = 2
+#
+# v2 → v3: key no longer follows the sample rate, BPM precise to about 0.1.
+MATCH_ALGO_VERSION = 3
 
 
 def find_youtube_match(source_title: str, source_artist: str,

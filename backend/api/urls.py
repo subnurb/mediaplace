@@ -65,11 +65,15 @@ urlpatterns = [
 
     # Library (cross-platform music library)
     path("library/", library_views.library_list),
+    path("library/download/", library_views.library_download),
+    path("library/tracks/<int:ts_id>/audio/", library_views.library_track_audio),
+    path("library/tracks/<int:ts_id>/dj/", library_views.library_track_dj),
     path("library/tracks/<int:ts_id>/fingerprint/", library_views.library_fingerprint_track),
     path("library/settings/", library_views.library_settings),
     path("library/settings/<int:playlist_id>/", library_views.library_settings_detail),
     path("library/settings/<int:playlist_id>/sync/", library_views.library_settings_sync),
     path("library/settings/<int:playlist_id>/stop/", library_views.library_settings_stop),
+    path("library/settings/<int:playlist_id>/download/", library_views.library_settings_download),
     path("library/analyze-all/", library_views.library_analyze_all),
 
 ]

@@ -200,6 +200,7 @@ class AudioFingerprint(models.Model):
     bpm = models.FloatField(null=True, blank=True)
     key = models.CharField(max_length=5, blank=True)    # 'C', 'F#', …
     mode = models.CharField(max_length=10, blank=True)  # 'major' | 'minor'
+    styles = models.JSONField(default=list)             # [[genre, sub-genre or ''], …], best first
     source = models.CharField(max_length=20, default="acoustid")
     algo_version = models.IntegerField(default=1)
     last_matched_at = models.DateTimeField(null=True, blank=True)
@@ -491,6 +492,7 @@ class LibraryPlaylist(models.Model):
             "playlist_id": self.playlist_id,
             "playlist_name": self.playlist_name,
             "track_count": self.track_count,
+            "downloaded_count": self.entries.filter(track_source__cached_audio__isnull=False).count(),
             "syncing": self.syncing,
             "sync_progress": self.sync_progress,
             "sync_phase": self.sync_phase,
@@ -567,6 +569,23 @@ class LocalFingerprint(models.Model):
 
     class Meta:
         db_table = "local_fingerprints"
+
+
+class DjTrack(models.Model):
+    """What a user prepared on the DJ decks for one audio file: cues, loops, corrected beat grid, gain.
+
+    Kept per TrackSource and not per song: two uploads of the same song rarely start at the same point.
+    `data` is written and read by the decks only (frontend/src/dj/saved.js).
+    """
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="dj_tracks")
+    track_source = models.ForeignKey(TrackSource, on_delete=models.CASCADE, related_name="dj_tracks")
+    data = models.JSONField(default=dict)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "dj_tracks"
+        unique_together = [("user", "track_source")]
 
 
 class UserProfile(models.Model):
